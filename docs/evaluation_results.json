@@ -1,0 +1,89 @@
+[
+  {
+    "model_id": "dou_datasetL_v1",
+    "csv_file": "datasetL.csv",
+    "sha256": "272a1fce8bfe4dba",
+    "rows_total": 12849,
+    "rows_test": 2570,
+    "features": [
+      "M_tar",
+      "gamma",
+      "b",
+      "v_mutual"
+    ],
+    "classification": {
+      "accuracy": 0.9712,
+      "macro_f1": 0.9697,
+      "baseline_majority_accuracy": 0.4763
+    },
+    "regression_m_lr": {
+      "mae_m_earth": 0.1897,
+      "rmse_m_earth": 0.7816,
+      "r2": 0.9543,
+      "baseline_median_mae": 2.4313
+    },
+    "regression_z_lr": {
+      "mae_fraction": 0.0107,
+      "r2": 0.9881
+    }
+  },
+  {
+    "model_id": "dou_datasetC_v1",
+    "csv_file": "datasetC.csv",
+    "sha256": "4b653e513b3464d8",
+    "rows_total": 3000,
+    "rows_test": 600,
+    "features": [
+      "M_tar",
+      "gamma",
+      "b",
+      "v_mutual",
+      "ztarg",
+      "zimp"
+    ],
+    "classification": {
+      "accuracy": 0.9717,
+      "macro_f1": 0.9693,
+      "baseline_majority_accuracy": 0.62
+    },
+    "regression_m_lr": {
+      "mae_m_earth": 0.1393,
+      "rmse_m_earth": 0.262,
+      "r2": 0.9958,
+      "baseline_median_mae": 3.4355
+    },
+    "regression_z_lr": {
+      "mae_fraction": 0.0154,
+      "r2": 0.9713
+    }
+  },
+  {
+    "model_id": "dou_datasetS_v1",
+    "csv_file": "datasetS.csv",
+    "sha256": "ccd99cfe15e1f067",
+    "rows_total": 4048,
+    "rows_test": 810,
+    "features": [
+      "M_tar",
+      "gamma",
+      "b",
+      "v_mutual",
+      "spin_speed"
+    ],
+    "classification": {
+      "accuracy": 0.9617,
+      "macro_f1": 0.9491,
+      "baseline_majority_accuracy": 0.5827
+    },
+    "regression_m_lr": {
+      "mae_m_earth": 0.1893,
+      "rmse_m_earth": 0.3833,
+      "r2": 0.9932,
+      "baseline_median_mae": 3.1808
+    },
+    "regression_z_lr": {
+      "mae_fraction": 0.0125,
+      "r2": 0.9886
+    }
+  }
+]

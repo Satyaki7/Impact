@@ -1,0 +1,14 @@
+# ImpactTrace Python Dependencies (use Python 3.10-3.12 in a fresh virtual environment)
+fastapi
+uvicorn[standard]
+pydantic
+sqlalchemy
+numpy
+scipy
+pandas
+scikit-learn
+h5py
+numba
+psutil
+httpx
+pytest

@@ -1,0 +1,44 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "impacttrace"
+version = "0.1.0"
+description = "Interactive planetary collision exploration, prediction, and simulation platform"
+requires-python = ">=3.10"
+dependencies = [
+    "fastapi",
+    "uvicorn[standard]",
+    "pydantic",
+    "sqlalchemy",
+    "numpy",
+    "scipy",
+    "pandas",
+    "scikit-learn",
+    "h5py",
+    "numba",
+    "psutil",
+    "httpx",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest",
+    "ruff",
+]
+dou-pretrained = [
+    "dill",
+    "tpot",
+]
+sph = [
+    "numba",
+    "swiftsimio",
+]
+
+[project.scripts]
+impacttrace = "impacttrace.cli:main"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
