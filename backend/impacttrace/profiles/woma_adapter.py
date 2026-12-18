@@ -526,6 +526,32 @@ def place_particles_seagen(
     pressures = np.asarray(radial_profile.pressure_pa, dtype=np.float64)
     temps = np.asarray(radial_profile.temperature_k, dtype=np.float64)
     mat_ids = np.asarray(radial_profile.material_ids, dtype=np.int32)
+
+    # Deterministic disk cache for SEAGen planetary particle shells (cuts repeat IC time & host RAM spikes)
+    import hashlib
+    from impacttrace.config import settings as _settings
+
+    h_key = hashlib.sha256()
+    h_key.update(radii.tobytes())
+    h_key.update(densities.tobytes())
+    h_key.update(mat_ids.tobytes())
+    h_key.update(f"{n_particles}:{seed}:{target_total_mass_kg}".encode("utf-8"))
+    ic_cache_dir = _settings.data_dir / "ic_cache"
+    ic_cache_file = ic_cache_dir / f"seagen_{h_key.hexdigest()[:20]}.npz"
+    if ic_cache_file.exists():
+        try:
+            with np.load(ic_cache_file) as cached:
+                return {
+                    "positions": np.array(cached["positions"], dtype=np.float64),
+                    "masses": np.array(cached["masses"], dtype=np.float64),
+                    "densities": np.array(cached["densities"], dtype=np.float64),
+                    "internal_energies": np.array(cached["internal_energies"], dtype=np.float64),
+                    "material_ids": np.array(cached["material_ids"], dtype=np.int32),
+                    "smoothing_lengths": np.array(cached["smoothing_lengths"], dtype=np.float64),
+                }
+        except Exception:
+            pass
+
     u_cold_table = get_u_cold_table()
 
     if radial_profile.internal_energy_j_kg is not None and len(radial_profile.internal_energy_j_kg) == len(radii):
@@ -631,7 +657,7 @@ def place_particles_seagen(
     # Smooth initial smoothing lengths h_i = eta * (m_i / rho_i)^(1/3)
     h_p = 1.25 * np.cbrt(masses / np.maximum(rho_p, 1.0))
 
-    return {
+    result = {
         "positions": pos,
         "masses": masses,
         "densities": rho_p,
@@ -639,6 +665,12 @@ def place_particles_seagen(
         "material_ids": mat_p,
         "smoothing_lengths": h_p,
     }
+    try:
+        ic_cache_dir.mkdir(parents=True, exist_ok=True)
+        np.savez(ic_cache_file, **result)
+    except Exception:
+        pass
+    return result
 
 
 def _fallback_spherical_particles(

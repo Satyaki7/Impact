@@ -259,9 +259,14 @@ def compute_cuda_tier_budgets(
     # Account for spatial-hash/octree overhead (~1.6x safety factor)
     max_by_vram = int(min(MAX_CUDA_PARTICLES_CAP, usable_vram_bytes / (BYTES_PER_PARTICLE_VRAM * 1.6)))
 
-    # Host RAM ceiling (reserving >= 2 GB for OS + FastAPI + HDF5 I/O)
-    usable_ram_bytes = max(256.0 * (1024**2), (available_ram_gb - 2.0) * (1024**3) * 0.65)
-    max_by_ram = int(min(MAX_CUDA_PARTICLES_CAP, usable_ram_bytes / (BYTES_PER_PARTICLE_HOST_RAM * 2.5)))
+    # Host RAM ceiling (accounting for realistic SEAGen + NumPy + HDF5 + post-processing peak ~2.6 KB/particle).
+    # On 8 GB laptops with ~1 GB free RAM, reserve 400 MB for OS/FastAPI so Python never swaps to disk.
+    if available_ram_gb <= 3.0:
+        usable_ram_bytes = max(96.0 * (1024**2), (available_ram_gb - 0.40) * (1024**3) * 0.65)
+        max_by_ram = int(min(MAX_CUDA_PARTICLES_CAP, usable_ram_bytes / 2600.0))
+    else:
+        usable_ram_bytes = max(256.0 * (1024**2), (available_ram_gb - 2.0) * (1024**3) * 0.65)
+        max_by_ram = int(min(MAX_CUDA_PARTICLES_CAP, usable_ram_bytes / (BYTES_PER_PARTICLE_HOST_RAM * 2.5)))
 
     # Disk ceiling for Research Mode (91 snapshots * ~72 bytes/particle compressed)
     usable_disk_bytes = max(128.0 * (1024**2), free_disk_gb * (1024**3) * 0.25)

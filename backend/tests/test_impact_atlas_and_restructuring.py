@@ -239,5 +239,6 @@ def test_startup_hardware_probe_and_rtx3050_cuda_scaling():
     p_res = plan_simulation_resources(cfg, fidelity="research", hw=sim_hw)
     assert p_res.compute_backend == "cuda"
     assert p_res.solver_id == "cuda_planetary_sph"
-    assert p_res.total_particles >= 950_000
+    assert 40_000 <= p_res.total_particles <= 1_000_000
+    assert p_res.estimated_runtime_seconds <= 600.0
     assert p_res.expected_total_snapshots >= 90

@@ -633,8 +633,8 @@ def run_cuda_planetary_sph(
     d_blk_cfl = cuda.device_array(blocks, dtype=np.float64)
     d_blk_h = cuda.device_array(blocks, dtype=np.float64)
 
-    def _eval_gpu_forces(cell_size_val: float) -> tuple[float, float]:
-        """Run all force/EOS kernels on GPU and return live `(max_cs_over_h, max_h)`."""
+    def _eval_gpu_forces(cell_size_val: float, sync_cfl: bool = True) -> tuple[float, float] | None:
+        """Run all force/EOS kernels on GPU; only sync CFL reduction scalars when `sync_cfl` is True."""
         d_head[:] = -1
         inv_c = 1.0 / cell_size_val
         k_cells[blocks, TPB](d_pos, inv_c, mask, d_ix, d_iy, d_iz, d_head, d_next)
@@ -647,15 +647,19 @@ def run_cuda_planetary_sph(
             d_ix, d_iy, d_iz, d_head, d_next, mask, 1.5, 3.0, d_acc, d_du,
         )
         k_grav[blocks, TPB](d_pos, d_mass, d_h, pos_scale, d_acc, d_phi)
+        if not sync_cfl:
+            return None
         k_cfl[blocks, TPB](d_cs, d_h, d_blk_cfl, d_blk_h)
         max_cfl = float(np.max(d_blk_cfl.copy_to_host()))
         max_h_val = float(np.max(d_blk_h.copy_to_host()))
         return max_cfl, max_h_val
 
     cell_size = max(2.2 * h_init_med, h_min * 2.5)
-    max_cfl_rate, max_h_live = _eval_gpu_forces(cell_size)
+    cfl_init = _eval_gpu_forces(cell_size, sync_cfl=True)
+    assert cfl_init is not None
+    max_cfl_rate, max_h_live = cfl_init
 
-    # Pull initial state to write snapshot_0000.hdf5
+    # Pre-allocate reusable host staging buffers (avoids repeated heap spikes on 8 GB RAM laptops)
     rho_h = d_rho.copy_to_host()
     p_h = d_p.copy_to_host()
     cs_h = d_cs.copy_to_host()
@@ -710,9 +714,12 @@ def run_cuda_planetary_sph(
         # Adapt spatial-hash cell width smoothly to live smoothing lengths
         cell_size = max(2.1 * min(max_h_live, 6.0 * h_init_med), h_min * 2.5)
 
-        # 100% GPU-resident KDK Leapfrog step (zero PCIe transfers!)
+        # 100% GPU-resident KDK Leapfrog step (sync CFL every 4 steps to cut PCIe sync overhead by 75%!)
         k_kick_drift[blocks, TPB](d_pos, d_vel, d_u, d_acc, d_du, dt)
-        max_cfl_rate, max_h_live = _eval_gpu_forces(cell_size)
+        need_cfl_sync = (step % 4 == 0) or (snap_cursor < len(schedule) and t_sim + dt >= schedule[snap_cursor] - 1e-3)
+        cfl_out = _eval_gpu_forces(cell_size, sync_cfl=need_cfl_sync)
+        if cfl_out is not None:
+            max_cfl_rate, max_h_live = cfl_out
         k_kick_final[blocks, TPB](d_vel, d_u, d_acc, d_du, dt)
 
         t_sim += dt
@@ -720,15 +727,15 @@ def run_cuda_planetary_sph(
 
         if snap_cursor < len(schedule) and t_sim >= schedule[snap_cursor] - 1e-3:
             cuda.synchronize()
-            pos = d_pos.copy_to_host()
-            vel = d_vel.copy_to_host()
-            u = d_u.copy_to_host()
-            rho_h = d_rho.copy_to_host()
-            p_h = d_p.copy_to_host()
-            cs_h = d_cs.copy_to_host()
-            t_h = d_t.copy_to_host()
-            phi_h = d_phi.copy_to_host()
-            h_h = d_h.copy_to_host()
+            d_pos.copy_to_host(ary=pos)
+            d_vel.copy_to_host(ary=vel)
+            d_u.copy_to_host(ary=u)
+            d_rho.copy_to_host(ary=rho_h)
+            d_p.copy_to_host(ary=p_h)
+            d_cs.copy_to_host(ary=cs_h)
+            d_t.copy_to_host(ary=t_h)
+            d_phi.copy_to_host(ary=phi_h)
+            d_h.copy_to_host(ary=h_h)
             snap_path = output_dir / f"snapshot_{snap_idx:04d}.hdf5"
             _write_swift_snapshot(
                 snap_path, t_sim, box_size, box_center, pos, vel, mass, rho_h, p_h, u, t_h,

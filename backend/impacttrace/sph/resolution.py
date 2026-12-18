@@ -326,9 +326,24 @@ def plan_simulation_resources(
         n_imp = max(150, int(round(n_tar * gamma_raw)))
         total_p = n_tar + n_imp
     elif use_cuda:
-        # VRAM/RAM/disk-bounded CUDA GPU tier budget (never exceeding physical capacity)
+        # Invert the GPU runtime model via bisection (just like CPU!) bounded by VRAM/RAM/disk tier cap
+        # so High finishes in ~60s (~24k-32k particles on RTX 3050), Higher in ~3 min, Research in ~8 min,
+        # instead of blindly saturating VRAM with 90k particles on a 1 GB-free-RAM laptop!
         tier_cap = int(hw_cap.tier_particle_budgets.get(fidelity, 40_000))
-        target_total = max(2000, tier_cap)
+        gpu_target_wall_s = {
+            "high": 65.0,
+            "higher": 180.0,
+            "research": 480.0,
+        }[fidelity]
+        lo_n, hi_n = 4000, max(6000, tier_cap)
+        for _ in range(18):
+            mid_n = (lo_n + hi_n) // 2
+            w_s, _, _ = _eval_wall_s(mid_n)
+            if w_s <= gpu_target_wall_s:
+                lo_n = mid_n
+            else:
+                hi_n = mid_n
+        target_total = max(4000, min(lo_n, tier_cap))
         n_tar = max(500, int(round(target_total / (1.0 + gamma_raw))))
         n_imp = max(250, min(target_total - n_tar, int(round(n_tar * gamma_raw))))
         total_p = n_tar + n_imp
