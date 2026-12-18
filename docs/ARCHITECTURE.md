@@ -1,100 +1,99 @@
 # ImpactTrace System Architecture
 
-**Purpose:** Document ImpactTrace's technical boundaries, FastAPI service layer, async SPH worker lifecycle, storage model, and CPU/CUDA compute scaling.  
-**Audience:** Software engineers, contributors, and technical reviewers.  
-**Last reviewed:** 2026-12-18
+ImpactTrace is organized as a standalone, decoupled full-stack scientific application: a Python FastAPI backend (`backend/impacttrace/`) paired with a React, TypeScript, and Three.js frontend (`frontend/src/`), with bundled scientific vendor libraries (`vendor/woma`, `vendor/seagen`), equations of state (`data/eos/`), and pretrained model artifacts (`data/model_artifacts/`).
 
 ---
 
-## 1. System Boundaries & Deployment Shape
+## 1. Repository Layout
 
-ImpactTrace is a **self-contained, single-repository scientific web application** (**Implemented**):
-
-- **Frontend (`frontend/`):** React 18 + TypeScript + Vite SPA using Three.js / React Three Fiber (`@react-three/fiber`, `@react-three/drei`) for 3D planet interiors, ML schematics, and real HDF5 particle playback. Proxies `/api/*` to FastAPI in development.
-- **Backend (`backend/impacttrace/`):** FastAPI REST + Server-Sent Events (SSE) service with domain-split routers, Pydantic v2 contracts, SQLAlchemy/SQLite persistence, bundled ML datasets/checkpoints, compressed M-ANEOS/AQUA EOS tables, vendored `WoMa`/`SEAGen` modules, and an in-tree Numba CPU + CUDA GPU Planetary SPH solver.
-- **External Solver (**Optional**):** An external compiled `SWIFT` executable may be configured via `IMPACTTRACE_SWIFT_BIN`, but is not required for local CPU or CUDA execution.
-
-```mermaid
-flowchart TB
-    subgraph Client["Browser Client (React + TypeScript + Three.js)"]
-        SB["Planetary Sandbox"]
-        IA["Impact Atlas"]
-        SIM["Simulations History & Playback"]
-    end
-
-    subgraph API["FastAPI /api/v1 (api/routers/)"]
-        HW["Startup Hardware Probe\n(hardware.py)"]
-        R1["health.py / bodies.py / atlas.py"]
-        R2["predictions.py"]
-        R3["jobs.py (REST + SSE) / experiments.py"]
-    end
-
-    subgraph Services["Domain Services (impacttrace/)"]
-        PROF["profiles/ (WoMa + SEAGen)"]
-        COLL["collision/ (Keplerian Geometry)"]
-        PRED["prediction/ (Compatibility + Dou / SHARD / Winter / collresolve)"]
-        PLAN["sph/resolution.py (CPU & CUDA Resource Planner)"]
-        JM["jobs/manager.py (ThreadPoolExecutor)"]
-        SPH["sph/ (Numba CPU v2 | Numba CUDA | Optional SWIFT)"]
-        POST["postprocess/ + visualization/telemetry.py"]
-    end
-
-    subgraph Persistence["Local Storage (data/)"]
-        SQL[("SQLite DB\n(experiments, simulation_jobs)")]
-        H5[("HDF5 Snapshots\n(data/jobs/<uuid>/snapshot_*.hdf5)")]
-    end
-
-    Client <-->|JSON / SSE| API
-    HW --> PLAN
-    R1 --> PROF
-    R2 --> COLL --> PRED
-    R3 --> JM --> PLAN --> PROF --> SPH
-    SPH --> H5
-    SPH --> POST
-    POST --> SQL
-    JM <--> SQL
-    H5 --> JM
+```text
+ImpactTrace/
+├── README.md                     # Installation & run instructions
+├── requirements.txt              # Python dependencies
+├── backend/
+│   ├── pyproject.toml            # Package metadata and CLI entry point
+│   ├── impacttrace/
+│   │   ├── api/                  # FastAPI app factory and modular routers
+│   │   ├── cli/                  # Typer CLI interface
+│   │   ├── collision/            # Keplerian approach kinematics & collision configs
+│   │   ├── experiments/          # SQLite persistence for jobs & experiments
+│   │   ├── jobs/                 # Asynchronous worker queue, SSE & HDF5 timeline extraction
+│   │   ├── origins/              # Impact Atlas curated sandbox-ready case catalog
+│   │   ├── physics/              # Planetary constants, Tillotson/M-ANEOS EOS, diagnostics
+│   │   ├── postprocess/          # Gravitational binding, remnant & bound-disk separation
+│   │   ├── prediction/           # ML compatibility layer & backend model adapters
+│   │   ├── profiles/             # Planet templates & WoMa/SEAGen interior builder
+│   │   ├── results/              # Canonical normalized result schemas
+│   │   ├── schemas/              # Pydantic request/response contracts
+│   │   ├── sph/                  # Numba CPU & CUDA Planetary SPH solvers, SWIFT adapter, planner
+│   │   ├── visualization/        # Precomputed snapshot telemetry & scale metadata
+│   │   └── hardware.py           # Startup CPU/RAM/disk/CUDA GPU probe
+│   └── tests/                    # Automated physics, API, job, and telemetry test suite
+├── frontend/
+│   ├── public/textures/          # 360° photographic Milky Way skybox panorama
+│   └── src/
+│       ├── api/                  # Typed HTTP + SSE client
+│       ├── components/           # Three.js 3D renderers, planet shaders, cards, legends
+│       ├── pages/                # Planetary Sandbox, Impact Atlas, Simulations
+│       ├── types/                # Shared TypeScript interfaces
+│       └── utils/                # Planet visual specs & thermal/density colormaps
+├── data/
+│   ├── eos/                      # Compressed M-ANEOS & AQUA equation-of-state tables
+│   ├── model_artifacts/          # Bundled ML artifacts (Dou, SHARD, Winter ResNet)
+│   └── jobs/                     # Runtime HDF5 snapshots, logs, and SQLite database
+├── vendor/
+│   ├── woma/                     # Hydrostatic planetary profile solver
+│   └── seagen/                   # Stretched equal-area spherical particle placement
+└── docs/                         # Architecture, API, science, and frontend documentation
 ```
 
 ---
 
-## 2. Backend Layering & Router Map
+## 2. Startup Hardware Detection & Compute Routing
 
-Routes are strictly separated from scientific computation (**Implemented**):
+At startup, `impacttrace.hardware.detect_hardware_capabilities()` inspects the host machine:
 
-| Router Module | Prefix / Endpoints | Backing Service |
-|---|---|---|
-| [`api/routers/health.py`](../backend/impacttrace/api/routers/health.py) | `GET /health`, `/system/hardware`, `/eos` | `hardware.py`, `prediction_engine`, `eos_registry` |
-| [`api/routers/bodies.py`](../backend/impacttrace/api/routers/bodies.py) | `GET/POST /templates*`, `/profiles*` | `profile_service`, `visualization/engine.py` |
-| [`api/routers/predictions.py`](../backend/impacttrace/api/routers/predictions.py) | `GET /models`, `POST /collisions/validate`, `/predictions` | `collision/engine.py`, `prediction_engine`, `normalizer.py` |
-| [`api/routers/jobs.py`](../backend/impacttrace/api/routers/jobs.py) | `POST /simulation-jobs/plan`, `GET/POST /simulation-jobs`, `GET /jobs/{id}*`, `POST /postprocess/snapshot` | `job_manager`, `postprocess/processor.py` |
-| [`api/routers/experiments.py`](../backend/impacttrace/api/routers/experiments.py) | `GET/POST /experiments*`, `/experiments/compare` | `experiment_service` |
-| [`api/routers/atlas.py`](../backend/impacttrace/api/routers/atlas.py) | `GET /origins-library/cases*` | `impact_atlas_service` |
+1. **Windows CUDA DLL Bootstrap:** On Windows, registers standard CUDA Toolkit directories (`CUDA_PATH`, `Program Files\NVIDIA GPU Computing Toolkit\CUDA`) and pip-installed `nvidia/*` / `torch/lib` directories via `os.add_dll_directory` before probing CUDA.
+2. **GPU & Runtime Probe:** Queries `nvidia-smi` for GPU name and VRAM, then tests `numba.cuda`, `cupy`, and `torch.cuda`.
+3. **Automatic Backend Selection:**
+   - **CUDA GPU Mode:** When a live CUDA runtime and GPU with sufficient VRAM are detected, sets `compute_backend = "cuda"`, routes jobs to `local-cuda-worker-0`, and scales fidelity particle budgets dynamically using free VRAM, free RAM, and free disk space (up to one million particles on high-VRAM GPUs).
+   - **Multi-Core CPU Mode:** When no CUDA runtime is active, configures Numba's worker thread pool (reserving one logical thread for OS and API responsiveness), routes jobs to `local-cpu-worker-0`, and calibrates CPU particle budgets (`High` targets roughly 9,000–10,000 particles on a modern multi-core laptop, scaling upward for `Higher` and `Research`).
+   - If an NVIDIA GPU is present via `nvidia-smi` without a Python CUDA runtime installed, startup logs a warning with the exact pip install command required to enable GPU acceleration.
 
 ---
 
-## 3. Startup Hardware Probe & CPU / CUDA Execution Model
+## 3. Core Backend Pipeline
 
-At application startup (`create_app()` in [`api/main.py`](../backend/impacttrace/api/main.py)), [`hardware.py`](../backend/impacttrace/hardware.py) probes the host machine once and caches a `HardwareCapabilities` profile (**Implemented**):
+```mermaid
+flowchart LR
+    A[Planet Templates / Custom Creator] --> B[WoMa Hydrostatic Interior + SEAGen Shells]
+    B --> C[Keplerian Collision Configuration]
+    C --> D[Adaptive Resource Planner]
+    D --> E[SWIFT-Format HDF5 Initial Conditions]
+    E --> F[Async Job Manager + SSE Stream]
+    F --> G[Planetary SPH Solver: CUDA GPU or Numba CPU]
+    G --> H[HDF5 Snapshots on Disk]
+    H --> I[Post-Processor: Remnants, Bound Disk, Conservation]
+    I --> J[SQLite Persistence + Timeline & Binary Frame API]
+```
 
-1. **NVIDIA CUDA GPU Path (**Implemented**, hardware-dependent):** Probes `numba.cuda.is_available()`, `cupy`, and `nvidia-smi`. When CUDA is active, sets `compute_backend = "cuda"`, routes SPH jobs to [`cuda_sph_solver.py`](../backend/impacttrace/sph/cuda_sph_solver.py), keeps particle state resident in GPU VRAM, and transfers to host RAM only at scheduled HDF5 snapshot times.
-2. **Multi-Core CPU Path (**Implemented**, default on CPU-only machines):** Inspects CPU model, physical cores, logical threads, clock frequency (`psutil.cpu_freq()`), available RAM, and free disk. Automatically configures `numba.set_num_threads(max(1, logical_threads - 1))` on 4+ thread CPUs and uses [`numba_sph_solver.py`](../backend/impacttrace/sph/numba_sph_solver.py) (Barnes-Hut $O(N \log N)$ gravity + spatial-hash Wendland $C^2$ `grad-h` SPH).
-
-### VRAM, Host RAM & Disk Scaling Budgets
-
-GPU VRAM budget is modeled at `~240 bytes/particle × 1.6` safety factor (`~384 MB` per 1M particles), reserving `max(0.75 GB, 18% VRAM)` for OS/display and `>= 2 GB` host RAM. Compressed HDF5 snapshots (`lzf`) use `~72 bytes/particle/snapshot`.
-
-| Hardware Profile | High (30–36 snaps) | Higher (60–65 snaps) | Research (90+ snaps) | Validation Status |
-|---|---:|---:|---:|---|
-| **CPU-Only (8–12 threads, 16 GB RAM)** | ~6,000–12,000 | ~10,000–18,000 | ~15,000–28,000 | **Validated** (empirical CPU planner) |
-| **RTX 3050 Laptop (4 GB VRAM, 16 GB RAM)** | ~60,000 | ~175,000 | ~450,000 | **Implemented** (budget math unit-tested; live GPU run pending hardware) |
-| **RTX 3050 Desktop (8 GB VRAM, 16+ GB RAM)** | ~120,000 | ~350,000 | 1,000,000 | **Implemented** (budget math unit-tested; live GPU run pending hardware) |
+### Key Subsystems
+- **Planet Profiles (`profiles/`):** Provides scientifically grounded templates (Earth, Theia, Moon, Mars, Venus, Mercury, Water-Rich Ocean World, Rocky Super-Earth) and custom body creation using WoMa hydrostatic equilibrium profiles and SEAGen equal-mass spherical shell packing.
+- **Collision Configuration (`collision/`):** Computes analytical hyperbolic Keplerian approach trajectories so bodies arrive at contact with exact requested velocity and impact angle, zeroing initial center-of-mass linear momentum and preserving target/impactor role ordering.
+- **Planetary SPH Solvers (`sph/`):**
+  - `numba_sph_solver.py` (Multi-Core CPU): Wendland kernel with Newton-Raphson adaptive smoothing lengths (`grad-h`), 3D spatial-hash neighbor search, Numba-parallel Barnes-Hut octree self-gravity, Monaghan-Balsara artificial viscosity, and Tillotson (with cold energy curve) plus tabulated M-ANEOS equations of state.
+  - `cuda_sph_solver.py` (NVIDIA CUDA GPU): 100% GPU-resident Kick-Drift-Kick Leapfrog integration with live on-device CFL timestep reduction, dynamic spatial-hash cell sizing, Newton-Raphson `grad-h`, Balsara shear switch, and mixed-precision FP32/FP64 tiled shared-memory self-gravity (unlocking full FP32 GeForce RTX throughput while maintaining double-precision positions and conservation). Host transfers occur only when writing scheduled HDF5 snapshots.
+  - `swift_adapter.py`: Prepares SWIFT-compatible HDF5 initial conditions and enforces GPU-first dispatch with guarded CPU fallback (refusing unsafe CPU fallback when a GPU-sized particle budget exceeds safe CPU limits, and recording planned vs. executed backend and any fallback reason explicitly in metadata).
+  - `benchmark.py`: Provides separate empirical CPU and CUDA GPU micro-benchmarks that fit measured step-time scaling curves for the adaptive resource planner instead of using fixed hardware speedup multipliers.
+- **Async Job Manager (`jobs/manager.py`):** Persists job metadata and logs in SQLite, streams real-time progress over Server-Sent Events (SSE), and extracts stratified playback timelines (up to 12,000 displayed particles per frame) along with binary `Float32Array` frames.
+- **Post-Processing (`postprocess/processor.py`):** Runs iterative gravitational binding seeded at minimum gravitational potential to separate the Largest Remnant, Second Largest Remnant, Bound Circumplanetary Disk, Fallback Ejecta, and Escaping Material, enforcing full mass closure and reporting energy, linear momentum, and angular momentum drift.
 
 ---
 
-## 4. Async Job Worker & Storage Architecture
+## 4. Frontend Architecture
 
-- **Worker Model (`jobs/manager.py`):** Uses a bounded `ThreadPoolExecutor(max_workers=2)` with cooperative `threading.Event` cancellation so long SPH runs never block FastAPI HTTP/SSE handlers.
-- **SQLite Persistence (`experiments/database.py`):** Stores `experiments` (`ExperimentRow`) and `simulation_jobs` (`SimulationJobRow`) in `data/impacttrace.db` (PostgreSQL-compatible via `IMPACTTRACE_DB_URL`). Jobs survive backend restarts.
-- **HDF5 Artifacts (`data/jobs/<job_id>/`):** Each simulation writes `ic.hdf5`, `params.yml`, `job.log`, and `snapshot_0000.hdf5`..`snapshot_NNNN.hdf5` containing `Coordinates`, `Velocities`, `Masses`, `Densities`, `Pressures`, `InternalEnergies`, `Temperatures`, `SmoothingLengths`, `SoundSpeeds`, `Potentials`, `MaterialIDs`, and `BodyIDs`.
-- **Security Confinement:** `POST /api/v1/postprocess/snapshot` enforces strict path confinement inside `settings.data_dir` and `settings.project_root` (returning HTTP `403` on traversal attempts).
+The frontend (`frontend/src/`) is a single-page React + TypeScript application organized into three primary workspaces:
+
+1. **Planetary Sandbox (`pages/SandboxPage.tsx`):** Full-screen interactive 3D studio with an auto-collapsible left `Collision Experiment` panel, non-blocking floating hairline progress indicator during simulation runs, automatic transition into 3D SPH playback upon completion, floating glassmorphic cinema timeline dock, and tabbed scientific inspector (`Remnants & Outcome`, `Physics & Conservation`, `Planet Interiors & Evidence`, `Solver Logs`).
+2. **Impact Atlas (`pages/ImpactAtlasPage.tsx`):** Curated showcase of sandbox-ready historical planetary collision cases with one-click launch into the Planetary Sandbox.
+3. **Simulations (`pages/SimulationsPage.tsx`):** Persistent run archive with status filtering, search, side-by-side run comparison, Sandbox reload, and full 3D Replay playback.

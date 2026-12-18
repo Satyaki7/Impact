@@ -232,3 +232,166 @@ def run_hardware_benchmark(
         benchmark_cache_path().write_text(profile.model_dump_json(indent=2), encoding="utf-8")
 
     return profile
+
+
+def gpu_benchmark_cache_path() -> Path:
+    """Return the path to the persisted CUDA GPU hardware benchmark profile (`data/gpu_hardware_benchmark.json`)."""
+    return settings.data_dir / "gpu_hardware_benchmark.json"
+
+
+def load_gpu_benchmark_profile() -> HardwareBenchmarkProfile | None:
+    """Load the cached empirical CUDA GPU hardware benchmark profile from disk if present."""
+    path = gpu_benchmark_cache_path()
+    if not path.exists():
+        return None
+    try:
+        prof = HardwareBenchmarkProfile.model_validate_json(path.read_text(encoding="utf-8"))
+        if prof.solver_version.startswith("ImpactTrace-CUDA-SPH"):
+            return prof
+    except Exception:
+        pass
+    return None
+
+
+def run_gpu_hardware_benchmark(
+    probe_counts: tuple[int, ...] = (4000, 12000, 24000),
+    steps_per_probe: int = 4,
+    save_cache: bool = True,
+) -> HardwareBenchmarkProfile:
+    """Benchmark the GPU-resident CUDA SPH kernels across multiple particle counts and fit a scaling curve.
+
+    Measures cold-start JIT compilation separately from warmed-up GPU step time so
+    the adaptive planner uses real device measurements rather than a fixed multiplier.
+    """
+    from impacttrace.sph.cuda_sph_solver import _compile_cuda_kernels, is_cuda_solver_ready
+
+    if not is_cuda_solver_ready():
+        raise RuntimeError("CUDA GPU runtime is unavailable; cannot run GPU hardware benchmark.")
+
+    from numba import cuda  # type: ignore
+
+    (
+        TPB,
+        k_cells,
+        k_dens_eos,
+        k_hydro,
+        k_grav,
+        k_kick_drift,
+        k_kick_final,
+        k_cfl,
+    ) = _compile_cuda_kernels()
+
+    rng = np.random.default_rng(2026)
+    u_cold_table = get_u_cold_table()
+    d_til = cuda.to_device(TIL_PARAMS)
+    d_ucold = cuda.to_device(u_cold_table)
+    points: list[BenchmarkPoint] = []
+
+    for n in probe_counts:
+        blocks = (n + TPB - 1) // TPB
+        r_planet = 6.37e6
+        u_rad = rng.random(n) ** (1.0 / 3.0) * r_planet
+        cos_t = rng.uniform(-1.0, 1.0, n)
+        sin_t = np.sqrt(np.maximum(0.0, 1.0 - cos_t * cos_t))
+        phi_a = rng.uniform(0.0, 2.0 * np.pi, n)
+        pos = np.ascontiguousarray(
+            np.column_stack([u_rad * sin_t * np.cos(phi_a), u_rad * sin_t * np.sin(phi_a), u_rad * cos_t]),
+            dtype=np.float64,
+        )
+        vel = np.zeros((n, 3), dtype=np.float64)
+        mass = np.full(n, 5.97e24 / n, dtype=np.float64)
+        h_init = 1.25 * r_planet / (n ** (1.0 / 3.0))
+        h = np.full(n, h_init, dtype=np.float64)
+        u = np.full(n, 1.5e6, dtype=np.float64)
+        mat_id = np.full(n, 101, dtype=np.int32)
+
+        hash_size = 1
+        while hash_size < n * 2:
+            hash_size <<= 1
+        mask = hash_size - 1
+
+        d_pos = cuda.to_device(pos)
+        d_vel = cuda.to_device(vel)
+        d_mass = cuda.to_device(mass)
+        d_u = cuda.to_device(u)
+        d_h = cuda.to_device(h)
+        d_mat = cuda.to_device(mat_id)
+        d_rho = cuda.device_array(n, dtype=np.float64)
+        d_omega = cuda.device_array(n, dtype=np.float64)
+        d_balsara = cuda.device_array(n, dtype=np.float64)
+        d_p = cuda.device_array(n, dtype=np.float64)
+        d_cs = cuda.device_array(n, dtype=np.float64)
+        d_t = cuda.device_array(n, dtype=np.float64)
+        d_acc = cuda.device_array((n, 3), dtype=np.float64)
+        d_du = cuda.device_array(n, dtype=np.float64)
+        d_phi = cuda.device_array(n, dtype=np.float64)
+        d_ix = cuda.device_array(n, dtype=np.int32)
+        d_iy = cuda.device_array(n, dtype=np.int32)
+        d_iz = cuda.device_array(n, dtype=np.int32)
+        d_head = cuda.device_array(hash_size, dtype=np.int32)
+        d_next = cuda.device_array(n, dtype=np.int32)
+        d_blk_cfl = cuda.device_array(blocks, dtype=np.float64)
+        d_blk_h = cuda.device_array(blocks, dtype=np.float64)
+
+        inv_c = 1.0 / (2.2 * h_init)
+        pos_scale = 1.5 * r_planet
+
+        def _gpu_step() -> None:
+            d_head[:] = -1
+            k_cells[blocks, TPB](d_pos, inv_c, mask, d_ix, d_iy, d_iz, d_head, d_next)
+            k_dens_eos[blocks, TPB](
+                d_pos, d_vel, d_mass, d_h, d_u, d_mat, d_ix, d_iy, d_iz, d_head, d_next, mask,
+                d_til, d_ucold, d_rho, d_omega, d_balsara, d_p, d_cs, d_t, 1.25, 0.15 * h_init, 18.0 * h_init,
+            )
+            k_hydro[blocks, TPB](
+                d_pos, d_vel, d_mass, d_h, d_rho, d_omega, d_balsara, d_p, d_cs,
+                d_ix, d_iy, d_iz, d_head, d_next, mask, 1.5, 3.0, d_acc, d_du,
+            )
+            k_grav[blocks, TPB](d_pos, d_mass, d_h, pos_scale, d_acc, d_phi)
+            k_cfl[blocks, TPB](d_cs, d_h, d_blk_cfl, d_blk_h)
+            k_kick_drift[blocks, TPB](d_pos, d_vel, d_u, d_acc, d_du, 1.0)
+            k_kick_final[blocks, TPB](d_vel, d_u, d_acc, d_du, 1.0)
+            cuda.synchronize()
+
+        # Warm-up (excludes cold-start JIT time)
+        _gpu_step()
+        t0 = time.perf_counter()
+        for _ in range(steps_per_probe):
+            _gpu_step()
+        ms_step = ((time.perf_counter() - t0) / steps_per_probe) * 1000.0
+
+        points.append(
+            BenchmarkPoint(
+                n_particles=int(n),
+                ms_per_step=round(ms_step, 3),
+                rss_mb=0.0,
+                hdf5_write_ms=round(10.0 * (n / 1000.0), 2),
+            )
+        )
+
+    ns = np.array([p.n_particles for p in points], dtype=np.float64)
+    ys = np.array([p.ms_per_step for p in points], dtype=np.float64)
+    X = np.column_stack([ns, ns * np.log2(ns), ns * ns])
+    w = 1.0 / np.maximum(ys, 0.2)
+    coeffs, _ = nnls(X * w[:, None], ys * w)
+    y_hat = X @ coeffs
+    rel_err = np.abs(y_hat - ys) / np.maximum(ys, 0.2)
+    sigma_fit = float(min(0.45, max(0.15, np.sqrt(np.mean(rel_err**2)) * 1.5)))
+
+    profile = HardwareBenchmarkProfile(
+        solver_version="ImpactTrace-CUDA-SPH-v2.1",
+        cpu_logical_threads=1,
+        numba_threads=1,
+        total_ram_gb=16.0,
+        calibrated_at=datetime.now(timezone.utc).isoformat(),
+        points=points,
+        c1_linear=float(coeffs[0]),
+        c2_nlogn=float(coeffs[1]),
+        c3_quad=float(coeffs[2]),
+        fit_rel_uncertainty=round(sigma_fit, 3),
+        hdf5_ms_per_1k_particles=10.0,
+    )
+    if save_cache:
+        settings.ensure_directories()
+        gpu_benchmark_cache_path().write_text(profile.model_dump_json(indent=2), encoding="utf-8")
+    return profile

@@ -1,39 +1,54 @@
-# ImpactTrace 5–7 Minute Demo Script
+# ImpactTrace Live Demo Walkthrough
 
-**Purpose:** Provide a reliable, reproducible 5–7 minute walkthrough of ImpactTrace's core workflows with backup recovery steps.  
-**Audience:** Presenters, teammates, and judges.  
-**Last reviewed:** 2026-12-18
+Use this guide to demonstrate ImpactTrace end to end in a live presentation.
 
 ---
 
-## Pre-Demo Checklist (2 minutes before)
-1. Start backend: `uvicorn impacttrace.api.main:app --port 8000`
-2. Start frontend: `cd frontend && npm run dev`
-3. Pre-run **one** completed SPH simulation (e.g., *Earth & Theia Giant Impact* at `High` fidelity) so it is already sitting in the **Simulations** tab as a guaranteed instant-playback backup.
+## 1. Start the Application
+
+1. In Terminal 1 (`backend/`):
+   ```bash
+   uvicorn impacttrace.api.main:app --reload --port 8000
+   ```
+   Point out the startup hardware probe in the terminal showing automatic detection of either **CUDA GPU Mode** (on NVIDIA RTX hardware) or **Multi-Core CPU Mode** with calibrated particle budgets.
+2. In Terminal 2 (`frontend/`):
+   ```bash
+   npm run dev
+   ```
+3. Open `http://localhost:5173`.
 
 ---
 
-## Live Walkthrough (6 minutes)
+## 2. Planetary Sandbox Setup
 
-### Minute 0:00 – 1:00 | The Problem & Product Vision
-- Open **Planetary Sandbox** (`http://localhost:5173`).
-- Explain why planetary collision science needs **both** fast ML prediction (instant parameter exploration) and real CPU SPH simulation (actual particle-level shock heating, tidal stripping, and debris formation).
+1. Show the 360-degree photographic Milky Way skybox and the sunlit 3D Earth + Theia approach preview.
+2. Drag to orbit around the planets and click **Interior Cutaway: ON** in the bottom-right corner to inspect the differentiated iron core and silicate mantle layers.
+3. Switch the **Impactor Planet** dropdown to *Water-Rich Ocean World*, *Venus*, or *Mars* — or click **+ Custom** to create a custom body — showing how the 3D planet surface, oceans, clouds, craters, and atmosphere update live from physical composition.
+4. Return to **Earth** and **Theia**, keep **High (30–36 snaps)** selected, and click **Run Physical Simulation**.
 
-### Minute 1:00 – 2:00 | Planet Creation & Interior Cutaway
-- Show the Target (`Earth`) and Impactor (`Theia`) planets in the 3D viewport.
-- Open the **Interiors** inspector tab and toggle **Interior Cutaway: ON/OFF** to show the hydrostatically solved iron core and silicate mantle layers.
+---
 
-### Minute 2:00 – 3:00 | Fast ML Estimate & Scientific Guardrails
-- Click **Fast ML Estimate** (~0.1s) to show the predicted collision regime, largest remnant mass, iron fraction, and clearly labeled **ML Schematic**.
-- Briefly mention the compatibility engine: ImpactTrace automatically selects the right dataset/model (`Dou et al.`, `SHARD`, `Winter ResNet`, or `collresolve`) and never silently drops unsupported physics like water or spin.
+## 3. Live Non-Blocking Simulation & Solver Logs
 
-### Minute 3:00 – 4:15 | Impact Atlas (Curated Case Studies)
-- Switch to the **Impact Atlas** tab.
-- Show the 6 famous collision scenarios (Earth–Moon, Mercury Mantle Stripping, Mars Borealis, Kepler-107c, Super-Mercuries, IVA Iron Core Exposure).
-- Click **Explore in Sandbox** on *Mercury Mantle-Stripping Impact* — show that `Proto-Mercury`, `Inner-Disk Embryo`, `2.6 v_esc`, and `32°` load immediately and are ready to simulate.
+1. While the SPH solver runs, show the floating translucent hairline progress indicator (`SIMULATING XX%` + live particle count and elapsed simulation time) while freely orbiting and zooming the 3D camera around the planets.
+2. Point out the live **Solver Logs** tab below the viewport streaming real particle counts, CFL steps, snapshot writes, and peak shock temperatures (`50,000+ K`).
 
-### Minute 4:15 – 6:00 | Actual SPH Playback & Target-Body Telemetry
-- Switch to the **Simulations** tab and open the pre-run Earth–Theia SPH job.
-- Play and scrub through the 3D HDF5 particle cloud across **Material**, **Temperature** (fixed 6-stop thermal scale in K), and **Density** (fixed Viridis log scale in kg/m³).
-- Highlight the top-left **Live Target-Body Telemetry Chart** tracking Target-origin particles synchronously as you scrub forward and backward.
-- Mention that the simulation ran locally on CPU with Barnes-Hut $O(N \log N)$ self-gravity, Wendland $C^2$ `grad-h` SPH, and real energy/angular-momentum conservation diagnostics.
+---
+
+## 4. Automatic Full-Width 3D SPH Playback
+
+1. As soon as the simulation finishes, the left configuration panel automatically collapses into a compact **☰ Configure Experiment** button so the 3D collision fills the full screen.
+2. Watch the real HDF5 SPH particles collide as sunlit planets deforming and erupting into incandescent molten magma and orbiting debris at 60 FPS (default **`0.5×`** playback speed, switchable between `0.25×`, `0.5×`, and `1×`).
+3. Use the floating glassmorphic cinema timeline dock at the bottom to scrub across physical simulation hours (`0h → 1h → 2h → 3h → 4h`) and jump directly to the amber **Impact Contact** marker.
+4. Toggle the top-right visualization modes:
+   - **Materials:** Sunlit planetary crust, glowing lava fissures, volumetric Gaussian bloom, and fine ejecta sparks.
+   - **Temperature:** Real blackbody fiery heat spectrum covering the full `250 K → 60,000+ K` shock plasma range.
+   - **Density:** High-contrast compression spectrum distinguishing tenuous vapor, mantle rock, and shock-compressed iron cores.
+5. Scroll to the inspector tabs to review **Remnants & Outcome** (Largest Remnant, Bound Disk, Escaping Ejecta) and **Physics & Conservation** (exact mass closure, momentum, and energy balance).
+
+---
+
+## 5. Impact Atlas & Simulations Replay
+
+1. Open **Impact Atlas** to browse curated historical planetary collision scenarios and click **Explore in Sandbox** on any case to load its planets, velocity, and impact angle directly into the Sandbox.
+2. Open **Simulations** to show the persistent SQLite run archive, filter or search past runs, compare two runs side by side, or click **Replay** for instant 3D playback with the external physical hour-by-hour scrubber.

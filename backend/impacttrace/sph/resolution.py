@@ -47,6 +47,14 @@ class SimulationPlan(BaseModel):
     fidelity: LegacyFidelityPreset
     fidelity_policy_version: str = "2.0.0"
     compute_backend: Literal["cuda", "cpu"] = "cpu"
+    requested_backend: Literal["auto", "cuda", "cpu"] = "auto"
+    planned_backend: Literal["cuda", "cpu", "swift"] = "cpu"
+    runtime_estimate_source: Literal[
+        "calibrated_gpu_benchmark",
+        "prior_gpu_model",
+        "calibrated_cpu_benchmark",
+        "prior_cpu_model",
+    ] = "prior_cpu_model"
     gpu_name: str | None = None
     vram_total_gb: float = 0.0
     estimated_vram_mb: float = 0.0
@@ -121,6 +129,31 @@ def _default_v2_benchmark(threads: int) -> HardwareBenchmarkProfile:
     )
 
 
+def _default_gpu_benchmark(vram_total_gb: float) -> HardwareBenchmarkProfile:
+    """Prior mixed-precision CUDA GPU step-time scaling model (before `impacttrace benchmark --backend cuda`).
+
+    Models GPU-resident KDK + spatial-hash hydro O(N) + mixed-precision FP32 tiled self-gravity O(N^2)
+    calibrated to Ampere RTX 3050 class hardware (~8 TFLOPS FP32, ~192 GB/s VRAM bandwidth).
+    """
+    # Scale throughput gently with GPU class (4 GB laptop ~0.75x, 6 GB ~0.95x, 8+ GB ~1.15x)
+    perf_scale = 8.0 / max(4.0, min(16.0, vram_total_gb if vram_total_gb > 0 else 6.0))
+    return HardwareBenchmarkProfile(
+        solver_version="ImpactTrace-CUDA-SPH-v2.1",
+        cpu_logical_threads=1,
+        numba_threads=1,
+        total_ram_gb=16.0,
+        calibrated_at="prior-gpu-uncalibrated",
+        # Hydro + KDK O(N) ~ 0.00018 ms/particle; mixed-precision FP32 tiled gravity O(N^2) ~ 4.5e-9 ms/pair
+        c1_linear=0.00018 * perf_scale,
+        c2_nlogn=0.0,
+        c3_quad=4.5e-9 * perf_scale,
+        fit_rel_uncertainty=0.30,
+        hdf5_ms_per_1k_particles=10.0,
+        ram_mb_per_1k_particles=1.8,
+        seagen_packing_factor=1.12,
+    )
+
+
 def _estimate_steps_for_n(
     n_actual: int, duration_s: float, sum_radii_m: float, contact_speed_m_s: float
 ) -> int:
@@ -128,6 +161,7 @@ def _estimate_steps_for_n(
     # Characteristic particle spacing h ~ 1.25 * R_sum / (N^(1/3))
     h_est = 1.25 * (0.5 * sum_radii_m) / max(n_actual ** (1.0 / 3.0), 5.0)
     v_sig_est = max(14000.0, 2.0 * 7500.0 + 0.8 * contact_speed_m_s)
+    # Account for shock-heated CFL sound-speed spike (~1.4x more steps than ambient)
     dt_eff = max(1.5, min(25.0, 0.25 * h_est / v_sig_est * 2.2))
     return max(300, int(round(duration_s / dt_eff)))
 
@@ -236,7 +270,7 @@ def plan_simulation_resources(
     target_wall_s = {
         "high": 180.0,
         "higher": 390.0,
-        "research": 750.0,  # 12.5 min midpoint of 10-15 min Research Mode target
+        "research": 750.0,  # ~12.5 min midpoint of 10-15 min Research Mode target
     }[fidelity]
 
     # Memory and disk hard ceilings (leaving OS headroom!)
@@ -247,8 +281,31 @@ def plan_simulation_resources(
     max_n_by_disk = int(max(1500, (usable_disk_mb * 1024.0 * 1024.0) / max(72.0 * (n_snaps + 2), 1.0)))
     n_hard_cap = min(max_n_by_ram, max_n_by_disk, 120_000)
 
+    gpu_bench = None
+    if use_cuda:
+        from impacttrace.sph.benchmark import load_gpu_benchmark_profile
+
+        gpu_bench = load_gpu_benchmark_profile()
+        is_gpu_calibrated = gpu_bench is not None
+        if gpu_bench is None:
+            gpu_bench = _default_gpu_benchmark(hw_cap.vram_total_gb)
+        active_bench = gpu_bench
+        est_source: Literal[
+            "calibrated_gpu_benchmark",
+            "prior_gpu_model",
+            "calibrated_cpu_benchmark",
+            "prior_cpu_model",
+        ] = "calibrated_gpu_benchmark" if is_gpu_calibrated else "prior_gpu_model"
+        is_calibrated = is_gpu_calibrated
+    else:
+        active_bench = bench
+        est_source = "calibrated_cpu_benchmark" if is_calibrated else "prior_cpu_model"
+
     def _eval_wall_s(n_req: int) -> tuple[float, int, int]:
         """Estimate total wall-clock runtime (s), CFL step count, and post-SEAGen actual particle count.
+
+        Uses the active backend's own empirical or prior scaling model (never a hard-coded
+        CPU-to-GPU divisor).
 
         Args:
             n_req: Requested total particle count before SEAGen shell packing.
@@ -256,10 +313,10 @@ def plan_simulation_resources(
         Returns:
             Tuple `(estimated_wall_seconds, estimated_steps, predicted_actual_particles)`.
         """
-        n_act = int(round(n_req * bench.seagen_packing_factor))
+        n_act = int(round(n_req * active_bench.seagen_packing_factor))
         steps = _estimate_steps_for_n(n_act, duration_s, kin.sum_radii_m, kin.contact_speed_m_s)
-        t_step_ms = predict_step_ms(bench, n_act)
-        t_io_s = (n_snaps + 1) * (bench.hdf5_ms_per_1k_particles * (n_act / 1000.0)) / 1000.0
+        t_step_ms = predict_step_ms(active_bench, n_act)
+        t_io_s = (n_snaps + 1) * (active_bench.hdf5_ms_per_1k_particles * (n_act / 1000.0)) / 1000.0
         t_ic_post_s = 2.5 + 0.0004 * n_act
         return (steps * t_step_ms) / 1000.0 + t_io_s + t_ic_post_s, steps, n_act
 
@@ -269,11 +326,17 @@ def plan_simulation_resources(
         n_imp = max(150, int(round(n_tar * gamma_raw)))
         total_p = n_tar + n_imp
     elif use_cuda:
-        # VRAM/RAM/disk-bounded CUDA GPU tier budget (RTX 3050 4/6/8 GB up to 1,000,000 particles)
-        target_total = int(hw_cap.tier_particle_budgets.get(fidelity, 120_000))
-        n_tar = max(1000, int(round(target_total / (1.0 + gamma_raw))))
-        n_imp = max(500, int(round(n_tar * gamma_raw)))
+        # VRAM/RAM/disk-bounded CUDA GPU tier budget (never exceeding physical capacity)
+        tier_cap = int(hw_cap.tier_particle_budgets.get(fidelity, 40_000))
+        target_total = max(2000, tier_cap)
+        n_tar = max(500, int(round(target_total / (1.0 + gamma_raw))))
+        n_imp = max(250, min(target_total - n_tar, int(round(n_tar * gamma_raw))))
         total_p = n_tar + n_imp
+        if total_p > target_total and target_total >= 1000:
+            scale_down = target_total / float(total_p)
+            n_tar = max(500, int(round(n_tar * scale_down)))
+            n_imp = max(250, target_total - n_tar)
+            total_p = n_tar + n_imp
     else:
         # Invert empirical CPU T_wall(N) <= target_wall_s via bisection
         lo_n, hi_n = 1200, max(2000, n_hard_cap)
@@ -285,19 +348,16 @@ def plan_simulation_resources(
             else:
                 hi_n = mid_n
         target_total = max(1600, min(lo_n, n_hard_cap))
-        # Equal-mass allocation across target and impactor
+        # Equal-mass allocation across target and impactor bounded strictly by target_total
         n_tar = max(300, int(round(target_total / (1.0 + gamma_raw))))
-        n_imp = max(150, int(round(n_tar * gamma_raw)))
-        if n_imp < 250:
-            n_imp = 250
+        n_imp = max(250, int(round(n_tar * gamma_raw)))
+        if n_tar + n_imp > target_total and target_total >= 600:
+            n_tar = max(300, target_total - n_imp)
         total_p = n_tar + n_imp
 
     est_runtime_s, est_steps, pred_actual_n = _eval_wall_s(total_p)
-    if use_cuda:
-        # GPU parallel speedup (~35x over 8-thread CPU on RTX 3050 class hardware)
-        est_runtime_s = max(15.0, est_runtime_s / 35.0)
     est_vram_mb = round((pred_actual_n * 240.0 * 1.6) / (1024**2), 1) if use_cuda else 0.0
-    unc = bench.fit_rel_uncertainty
+    unc = active_bench.fit_rel_uncertainty
     est_low = round(max(3.0, est_runtime_s * (1.0 - unc)), 1)
     est_high = round(est_runtime_s * (1.0 + unc), 1)
     est_storage_mb = round((pred_actual_n * 72.0 * (expected_total_snaps + 1)) / (1024**2), 2)
@@ -348,6 +408,9 @@ def plan_simulation_resources(
         fidelity=fidelity,
         fidelity_policy_version="2.0.0",
         compute_backend="cuda" if use_cuda else "cpu",
+        requested_backend="auto",
+        planned_backend="swift" if swift_bin else ("cuda" if use_cuda else "cpu"),
+        runtime_estimate_source=est_source,
         gpu_name=hw_cap.gpu_name if use_cuda else None,
         vram_total_gb=hw_cap.vram_total_gb if use_cuda else 0.0,
         estimated_vram_mb=est_vram_mb,

@@ -1,53 +1,64 @@
 # How ImpactTrace Works
 
-**Purpose:** Provide a plain-language walkthrough of ImpactTrace's scientific workflow from selecting two planets to viewing a 3D collision simulation.  
-**Audience:** Students, researchers, frontend developers, and first-time users. For low-level engineering boundaries and storage schemas, see [ARCHITECTURE.md](ARCHITECTURE.md).  
-**Last reviewed:** 2026-12-18
+This guide explains the complete scientific and software lifecycle of a planetary collision experiment in ImpactTrace, from selecting two planets to watching their real hydrodynamic collision unfold in three dimensions.
 
 ---
 
-## 1. Two Complementary Ways to Explore a Collision
+## Step 1: Constructing the Planetary Bodies
 
-When you pick a Target planet, an Impactor planet, an impact speed (in mutual escape velocities `v_esc`), and an impact angle (`0°` head-on to `75°` grazing), ImpactTrace gives you two clearly separated tools:
+Users choose either predefined planetary templates (*Earth*, *Theia*, *The Moon*, *Mars*, *Venus*, *Mercury*, *Water-Rich Ocean World*, *Rocky Super-Earth*) or build custom planets by specifying mass, iron core fraction, water mass fraction, and optional spin.
 
-1. **Fast ML Estimate (~0.1 seconds — Implemented):**  
-   Automatically selects a compatible machine-learning or analytic model to predict the collision regime, surviving remnant masses, and iron/water fractions. Shown as a clearly labeled **3D ML Schematic** — never as a real particle simulation.
-2. **Real Physical SPH Simulation (2–15 minutes — Implemented):**  
-   Constructs both planets out of thousands of 3D particles representing their iron cores and silicate mantles, simulates gravity and shock hydrodynamics over hours of physical time, saves scientific HDF5 snapshots, and plays back the real evolving particle cloud in 3D with a synchronized **Target-Body Temperature & Density chart**.
+- ImpactTrace solves a hydrostatic radial interior profile (core, silicate mantle, and optional water layer) using the bundled **WoMa** solver and caches solved profiles for fast reuse.
+- When preparing a simulation, the bundled **SEAGen** generator packs equal-mass SPH particles onto concentric stretched equal-area spherical shells matching each layer's radial boundaries and densities.
+- Target and impactor particle masses are calibrated globally so both bodies share consistent particle mass, exact total requested mass, and zero spurious center-of-mass drift.
 
 ---
 
-## 2. Step-by-Step Scientific Pipeline
+## Step 2: Configuring the Collision Trajectory
 
-```mermaid
-flowchart LR
-    P["1. Planet Profiles\n(Hydrostatic Core + Mantle)"] --> G["2. Keplerian Setup\n(Exact Contact Geometry)"]
-    G --> ML["3A. Fast ML Estimate\n(Auto-Selected Model -> ML Schematic)"]
-    G --> IC["3B. SEAGen Particle Shells\n(Equal Mass, Zero Momentum)"]
-    IC --> SPH["4. SPH Evolution\n(Gravity + Hydro + EOS -> HDF5)"]
-    SPH --> POST["5. Remnant Binding &\nTarget-Only Telemetry"]
-    POST --> VIZ["6. 3D Particle Playback\n(Material / Temp / Density)"]
-```
+Given the impact velocity (in multiples of mutual escape velocity) and impact angle (degrees), ImpactTrace's collision engine computes an exact analytical hyperbolic Keplerian approach starting several radii apart.
 
-### Step 1 — Building Realistic Differentiated Planets
-Whether you pick a template (`Earth`, `Theia`, `Mercury`, `Mars`, `Super-Earth`, etc.) or create a custom world, ImpactTrace solves a **hydrostatic equilibrium radial profile** ($\frac{dP}{dr} = -\frac{G m(r) \rho}{r^2}$) from center to surface using vendored **WoMa** or an outward Tillotson integrator. You can inspect the resulting core and mantle layers directly in 3D using the **Interior Cutaway: ON/OFF** toggle.
+- Under mutual self-gravity, the two planets curve toward one another and arrive at contact with the exact requested speed and impact parameter.
+- Each particle is tagged with its material identifier (iron, silicate, water) and origin body identifier (`BodyIDs`: target vs. impactor) inside a SWIFT-compatible HDF5 initial condition file.
 
-### Step 2 — Exact Keplerian Approach
-Instead of placing two planets on straight lines (where gravity would bend them off-target before impact), ImpactTrace backtracks both bodies along an exact **hyperbolic Keplerian orbit** to $2.2(R_1 + R_2)$ separation so they arrive at contact with your exact requested speed and impact angle, preserving your chosen Target and Impactor roles.
+---
 
-### Step 3A — Fast ML Compatibility & Prediction
-ImpactTrace checks each planet's mass, iron fraction, water content, and spin against every registered model (`Dou et al. L/C/S`, `SHARD`, `Winter ResNet`, `collresolve`). It **never silently drops** water or spin to force an incompatible model to run — instead it routes to a compatible predictor or reports explicit domain warnings.
+## Step 3: Automatic Hardware & Resource Planning
 
-### Step 3B — Real Particle Placement & SPH Evolution
-For a physical simulation, **SEAGen** packs equal-mass particles onto concentric spherical shells matching each planet's core-mantle boundary, zeroes total center-of-mass momentum, and tags every particle with `BodyIDs` (`0` = Target, `1` = Impactor). The **Planetary SPH Solver v2** then integrates:
-- **Self-gravity:** Barnes-Hut $O(N \log N)$ octree on CPU (or CUDA GPU kernels when an NVIDIA GPU is available).
-- **Hydrodynamics:** Wendland $C^2$ smoothing kernel with `grad-h` density correction and Monaghan–Balsara shock viscosity.
-- **Thermodynamics:** Tillotson EOS with cold-energy curve $u_{\text{cold}}(\rho)$ plus bundled M-ANEOS and AQUA tables.
+Before execution, the resource planner inspects the active compute backend detected at startup:
 
-Output cadence is selected via **High** (30–36 snapshots, default), **Higher** (60–65 snapshots), or **Research** (90+ event-adaptive snapshots). More snapshots improve temporal playback smoothness and analysis detail, not spatial convergence.
+- **Fidelity Tiers & Snapshot Cadence:**
+  - **High:** 30–36 total snapshots (default ~9,000–10,000 particles on CPU; scales up on CUDA GPU).
+  - **Higher:** 60–65 total snapshots with event-adaptive sampling around impact contact.
+  - **Research:** 90+ total snapshots over extended post-impact evolution.
+- Particle count is scaled automatically to respect available CPU threads, GPU VRAM, host RAM, and disk space without asking the user to tune raw numerical parameters.
 
-### Step 4 — Remnant Identification & Target-Only Telemetry
-After the final snapshot is written, the post-processor runs **iterative gravitational binding** to separate the surviving **Largest Remnant**, **Second Remnant**, **Bound Orbiting Disk**, **Fallback**, and **Escaping Debris**, and precomputes Target-origin (`BodyIDs == 0`) Temperature and Density time-series plus fixed global playback color scales for smooth 60 FPS scrubbing in Three.js.
+---
 
-### Step 5 — Impact Atlas Case Studies
-The **Impact Atlas** tab curates 6 famous planetary collisions ready to launch directly in the Sandbox (Earth–Moon, Mercury Mantle Stripping, Mars Borealis, Kepler-107c, Super-Mercuries, and IVA Iron Core Exposure). Clicking **Explore in Sandbox** loads that case's exact Target planet, Impactor planet, impact speed, and impact angle immediately.
+## Step 4: Running the Planetary SPH Simulation
+
+Submitting an experiment starts an asynchronous background job so the interface stays completely responsive:
+
+- **Hydrodynamics:** Particles evolve under pressure gradients, Monaghan-Balsara artificial viscosity for shock capture, and adaptive Wendland smoothing lengths (`grad-h`).
+- **Thermodynamics:** Pressure, sound speed, and temperature are computed from the Tillotson equation of state with cold compression energy curves (or tabulated M-ANEOS tables where configured).
+- **Self-Gravity:** Mutual gravitational attraction is computed across all particles using a Barnes-Hut octree on CPU or tiled GPU kernels on CUDA.
+- **Live Observability:** Every major stage and snapshot emits structured logs to the backend terminal, a persistent `job.log` file, and a live Server-Sent Events stream shown in both the non-blocking floating hairline progress indicator and the **Solver Logs** tab.
+
+---
+
+## Step 5: Post-Impact Analysis & Conservation Accounting
+
+Once all snapshots are written, ImpactTrace analyzes the final particle state:
+
+- **Remnant & Disk Separation:** Iterative gravitational binding identifies the Largest Remnant (planet), any Second Largest Remnant, Bound Circumplanetary Disk (particles with periapsis outside the primary's surface), Fallback Ejecta, and Unbound Escaping Material.
+- **Conservation Diagnostics:** Compares initial and final snapshots to report exact mass closure, linear momentum drift, angular momentum drift, and energy balance honestly from actual particle states.
+
+---
+
+## Step 6: Three-Dimensional Surface-Skin Playback
+
+As soon as the job finishes, the Planetary Sandbox automatically collapses the configuration panel and begins smooth 60-frame-per-second 3D playback:
+
+- **5-Pass WebGL Surface-Skin Pipeline:** Rather than drawing sparse flat dots, ImpactTrace renders all simulated particles as 32-bit floating-point depth sphere impostors, melts packed planetary interiors into a continuous smooth 3D skin via an edge-preserving bilateral blur, maps procedural continents/oceans/craters onto each particle's initial body coordinates, illuminates the surface with directional sunlight and Planckian molten magma glow, and applies half-resolution Gaussian bloom plus crisp ejecta sparks.
+- **Visual Modes:** Users can toggle seamlessly between **Materials** (sunlit crust + molten lava), **Temperature** (real blackbody fiery heat scale up to peak shock plasma temperatures), and **Density** (high-contrast compression spectrum from tenuous vapor to dense iron core).
+- **Universe Backdrop:** A 360-degree photographic Milky Way skybox wraps around the camera so orbiting in any direction feels like moving through real deep space.

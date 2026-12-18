@@ -3,6 +3,8 @@
  *
  * - Strictly separate color maps and normalization configurations for Temperature and Density.
  * - Fixed scale bounds across all playback frames (NO frame-by-frame autoscaling).
+ * - High-contrast audience-readable spectra covering full shock temperatures (up to 60k-80k+ K)
+ *   and planetary compression densities (tenuous vapor -> mantle -> shock-compressed core).
  * - Explicit handling of missing, NaN, Inf, non-positive, out-of-range, and vacuum values.
  */
 
@@ -24,39 +26,41 @@ function hexToRgb(hex: string): RGB {
   return [r, g, b];
 }
 
-// 1. Scientific Thermal Colour Map (Cold -> Deep Purple -> Blue -> Orange -> Yellow -> Extremely Hot)
+// 1. Real Blackbody Heat Colour Map (Cold Obsidian -> Deep Crimson -> Volcanic Red -> Fiery Orange -> Molten Gold -> Solar Yellow -> White-Hot 60k+ K)
 export const TEMPERATURE_STOPS: ColorStop[] = [
-  { pos: 0.0, hex: "#080B24", rgb: hexToRgb("#080B24") },
-  { pos: 0.2, hex: "#35105F", rgb: hexToRgb("#35105F") },
-  { pos: 0.42, hex: "#2455A4", rgb: hexToRgb("#2455A4") },
-  { pos: 0.66, hex: "#E66B24", rgb: hexToRgb("#E66B24") },
-  { pos: 0.84, hex: "#FFD166", rgb: hexToRgb("#FFD166") },
-  { pos: 1.0, hex: "#FFF4D6", rgb: hexToRgb("#FFF4D6") },
+  { pos: 0.0, hex: "#0A0E26", rgb: hexToRgb("#0A0E26") },
+  { pos: 0.16, hex: "#5C0A14", rgb: hexToRgb("#5C0A14") },
+  { pos: 0.34, hex: "#C81D11", rgb: hexToRgb("#C81D11") },
+  { pos: 0.52, hex: "#F46010", rgb: hexToRgb("#F46010") },
+  { pos: 0.70, hex: "#FFBA24", rgb: hexToRgb("#FFBA24") },
+  { pos: 0.86, hex: "#FFF07C", rgb: hexToRgb("#FFF07C") },
+  { pos: 1.0, hex: "#FFFFFF", rgb: hexToRgb("#FFFFFF") },
 ];
 
-// 2. Scientific Density Colour Map (Very Low -> Low -> Moderate -> High -> Extremely High)
+// 2. High-Contrast Planetary Density Colour Map (Vapor -> Spray -> Mantle -> Shock Core)
 export const DENSITY_STOPS: ColorStop[] = [
-  { pos: 0.0, hex: "#440154", rgb: hexToRgb("#440154") },
-  { pos: 0.25, hex: "#3B528B", rgb: hexToRgb("#3B528B") },
-  { pos: 0.5, hex: "#21918C", rgb: hexToRgb("#21918C") },
-  { pos: 0.75, hex: "#5EC962", rgb: hexToRgb("#5EC962") },
-  { pos: 1.0, hex: "#FDE725", rgb: hexToRgb("#FDE725") },
+  { pos: 0.0, hex: "#1B0642", rgb: hexToRgb("#1B0642") },
+  { pos: 0.22, hex: "#1E40AF", rgb: hexToRgb("#1E40AF") },
+  { pos: 0.44, hex: "#06B6D4", rgb: hexToRgb("#06B6D4") },
+  { pos: 0.66, hex: "#10B981", rgb: hexToRgb("#10B981") },
+  { pos: 0.84, hex: "#FACC15", rgb: hexToRgb("#FACC15") },
+  { pos: 1.0, hex: "#FF2E63", rgb: hexToRgb("#FF2E63") },
 ];
 
 // Muted neutral-dark sentinel for missing / invalid / vacuum particles (never pollutes active gradient)
-export const INVALID_PARTICLE_RGB: RGB = hexToRgb("#1E2433");
+export const INVALID_PARTICLE_RGB: RGB = hexToRgb("#181E2C");
 
 export const DEFAULT_COLOR_SCALES: SphColorScales = {
   temperature: {
     normalization: "log10",
     min_k: 250,
-    max_k: 15000,
+    max_k: 65000,
     unit: "K",
   },
   density: {
     normalization: "log10",
-    min_kg_m3: 10,
-    max_kg_m3: 15000,
+    min_kg_m3: 50,
+    max_kg_m3: 14000,
     vacuum_threshold_kg_m3: 10,
     unit: "kg/m³",
   },
@@ -112,11 +116,14 @@ export function mapDensityToRgb(
   ) {
     return INVALID_PARTICLE_RGB;
   }
-  const t =
+  const raw =
     scale.normalization === "linear"
       ? (rhoKgM3 - scale.min_kg_m3) / Math.max(scale.max_kg_m3 - scale.min_kg_m3, 1)
       : normalizeLogRange(rhoKgM3, scale.min_kg_m3, scale.max_kg_m3);
-  return sampleStops(DENSITY_STOPS, t);
+  // Gently expand the mid-to-high planetary compression band (1,500-12,000 kg/m³)
+  // so shock compression fronts, cores, and expanding vapor plumes stand out clearly
+  const stretched = Math.pow(Math.max(0, Math.min(1, raw)), 1.32);
+  return sampleStops(DENSITY_STOPS, stretched);
 }
 
 export function buildCssGradient(stops: ColorStop[]): string {

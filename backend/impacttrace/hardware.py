@@ -51,7 +51,7 @@ class HardwareCapabilities(BaseModel):
     gpu_detected: bool = False
     gpu_name: str | None = None
     cuda_available: bool = False
-    cuda_provider: Literal["numba_cuda", "cupy", "none"] = "none"
+    cuda_provider: Literal["numba_cuda", "cupy", "torch_cuda", "none"] = "none"
     vram_total_gb: float = 0.0
     vram_free_gb: float = 0.0
     compute_capability: str | None = None
@@ -103,17 +103,86 @@ def _query_nvidia_smi() -> dict[str, Any] | None:
         return None
 
 
-def _probe_cuda_runtime() -> tuple[bool, Literal["numba_cuda", "cupy", "none"], dict[str, Any]]:
-    """Check whether Numba CUDA or CuPy can execute kernels on a live NVIDIA GPU.
+def _bootstrap_windows_cuda_dlls() -> None:
+    """Register standard Windows CUDA Toolkit & pip-installed NVIDIA DLL folders before probing CUDA.
+
+    On Windows, Python 3.8+ does not search PATH for DLLs unless explicitly added via
+    `os.add_dll_directory`. Many RTX 3050 laptops have NVIDIA drivers + `CUDA_PATH` or
+    pip `nvidia-cuda-*` / `torch/lib` wheels installed, which `numba.cuda` misses without this.
+    """
+    if os.name != "nt":
+        return
+    candidates: list[str] = []
+    cuda_path = os.environ.get("CUDA_PATH") or os.environ.get("CUDA_HOME")
+    if cuda_path:
+        candidates.append(os.path.join(cuda_path, "bin"))
+        candidates.append(os.path.join(cuda_path, "nvvm", "bin"))
+
+    # Scan standard NVIDIA CUDA Toolkit install directories
+    toolkit_root = r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA"
+    if os.path.isdir(toolkit_root):
+        try:
+            for ver in sorted(os.listdir(toolkit_root), reverse=True):
+                candidates.append(os.path.join(toolkit_root, ver, "bin"))
+                candidates.append(os.path.join(toolkit_root, ver, "nvvm", "bin"))
+        except Exception:
+            pass
+
+    # Scan pip-installed nvidia/* and torch/lib wheels inside the active venv / site-packages
+    try:
+        import site
+
+        site_dirs = list(site.getsitepackages())
+        user_site = site.getusersitepackages()
+        if user_site:
+            site_dirs.append(user_site)
+        for sp in site_dirs:
+            nv_root = os.path.join(sp, "nvidia")
+            if os.path.isdir(nv_root):
+                for pkg in os.listdir(nv_root):
+                    for sub in ("bin", "lib", os.path.join("nvvm", "bin")):
+                        candidates.append(os.path.join(nv_root, pkg, sub))
+            candidates.append(os.path.join(sp, "torch", "lib"))
+    except Exception:
+        pass
+
+    cur_path = os.environ.get("PATH", "")
+    added: list[str] = []
+    for d in candidates:
+        if os.path.isdir(d):
+            try:
+                if hasattr(os, "add_dll_directory"):
+                    os.add_dll_directory(d)
+            except Exception:
+                pass
+            if d not in cur_path and d not in added:
+                added.append(d)
+    if added:
+        os.environ["PATH"] = os.pathsep.join(added) + os.pathsep + cur_path
+
+
+def _probe_cuda_runtime() -> tuple[
+    bool,
+    Literal["numba_cuda", "cupy", "torch_cuda", "none"],
+    dict[str, Any],
+    list[str],
+]:
+    """Check whether Numba CUDA, CuPy, or PyTorch CUDA can execute kernels on a live NVIDIA GPU.
 
     Returns:
-        Tuple of `(cuda_available, cuda_provider, gpu_info_dict)`.
+        Tuple of `(cuda_available, cuda_provider, gpu_info_dict, probe_errors)`.
     """
+    _bootstrap_windows_cuda_dlls()
     info: dict[str, Any] = {}
+    errors: list[str] = []
+
     try:
         from numba import cuda  # type: ignore
 
         if cuda.is_available():
+            # Verify live GPU execution & memory allocation (not just driver visibility)
+            probe_arr = cuda.device_array(16, dtype="float32")
+            _ = probe_arr.copy_to_host()
             dev = cuda.get_current_device()
             cc = getattr(dev, "compute_capability", None)
             info["gpu_name"] = dev.name.decode("utf-8") if isinstance(dev.name, bytes) else str(dev.name)
@@ -126,9 +195,10 @@ def _probe_cuda_runtime() -> tuple[bool, Literal["numba_cuda", "cupy", "none"], 
                 info["vram_total_gb"] = round(total_b / (1024**3), 2)
             except Exception:
                 pass
-            return True, "numba_cuda", info
-    except Exception:
-        pass
+            return True, "numba_cuda", info, errors
+        errors.append("numba.cuda.is_available() returned False (missing CUDA Toolkit / nvvm.dll or numba-cuda).")
+    except Exception as exc:
+        errors.append(f"numba.cuda probe failed: {exc}")
 
     try:
         import cupy as cp  # type: ignore
@@ -140,11 +210,25 @@ def _probe_cuda_runtime() -> tuple[bool, Literal["numba_cuda", "cupy", "none"], 
             info["gpu_name"] = name.decode("utf-8") if isinstance(name, bytes) else str(name)
             info["vram_free_gb"] = round(free_b / (1024**3), 2)
             info["vram_total_gb"] = round(total_b / (1024**3), 2)
-            return True, "cupy", info
-    except Exception:
-        pass
+            return True, "cupy", info, errors
+    except Exception as exc:
+        errors.append(f"cupy probe failed: {exc}")
 
-    return False, "none", info
+    try:
+        import torch  # type: ignore
+
+        if torch.cuda.is_available():
+            props = torch.cuda.get_device_properties(0)
+            info["gpu_name"] = str(props.name)
+            info["compute_capability"] = f"{props.major}.{props.minor}"
+            free_b, total_b = torch.cuda.mem_get_info(0)
+            info["vram_free_gb"] = round(free_b / (1024**3), 2)
+            info["vram_total_gb"] = round(total_b / (1024**3), 2)
+            return True, "torch_cuda", info, errors
+    except Exception as exc:
+        errors.append(f"torch.cuda probe failed: {exc}")
+
+    return False, "none", info, errors
 
 
 def compute_cuda_tier_budgets(
@@ -183,11 +267,13 @@ def compute_cuda_tier_budgets(
     usable_disk_bytes = max(128.0 * (1024**2), free_disk_gb * (1024**3) * 0.25)
     max_by_disk_research = int(usable_disk_bytes / (72.0 * 92.0))
 
-    hard_cap = max(20_000, min(max_by_vram, max_by_ram, max_by_disk_research, MAX_CUDA_PARTICLES_CAP))
+    # Enforce strict physical ceiling: never allow a nominal minimum floor to exceed physical capacity!
+    physical_cap = min(max_by_vram, max_by_ram, max_by_disk_research, MAX_CUDA_PARTICLES_CAP)
+    hard_cap = max(0, physical_cap)
 
-    # RTX 3050 / GPU tier targets scaled by VRAM class:
-    # - 4 GB RTX 3050 Laptop: ~60k High / ~180k Higher / ~450k Research
-    # - 6 GB RTX 3050:        ~90k High / ~260k Higher / ~750k Research
+    # RTX 3050 / GPU tier targets scaled by VRAM class and bounded strictly by physical_cap:
+    # - 4 GB RTX 3050 Laptop: ~60k High / ~175k Higher / ~500k Research (capped by free VRAM/RAM/disk)
+    # - 6 GB RTX 3050 Laptop: ~90k High / ~262k Higher / ~750k Research
     # - 8 GB+ RTX 3050/3060+: ~120k High / ~350k Higher / 1,000,000 Research
     vram_scale = min(1.0, max(0.45, vram_total_gb / 8.0))
     budgets = {
@@ -301,7 +387,7 @@ def detect_hardware_capabilities(force_refresh: bool = False) -> HardwareCapabil
         pass
 
     smi_info = _query_nvidia_smi()
-    cuda_ok, cuda_prov, rt_info = _probe_cuda_runtime()
+    cuda_ok, cuda_prov, rt_info, probe_errors = _probe_cuda_runtime()
 
     gpu_name = rt_info.get("gpu_name") or (smi_info.get("gpu_name") if smi_info else None)
     vram_total_gb = float(rt_info.get("vram_total_gb") or (smi_info.get("vram_total_gb") if smi_info else 0.0))
@@ -323,10 +409,14 @@ def detect_hardware_capabilities(force_refresh: bool = False) -> HardwareCapabil
     else:
         compute_backend = "cpu"
         if gpu_detected and not cuda_ok:
-            notes.append(
-                f"NVIDIA GPU detected ({gpu_name}, {vram_total_gb:.1f} GB VRAM), but CUDA runtime is unavailable. "
-                "Install CUDA Toolkit / numba-cuda to activate automatic GPU acceleration; using multi-core CPU."
+            msg = (
+                f"NVIDIA GPU detected ({gpu_name}, {vram_total_gb:.1f} GB VRAM), but no Python CUDA runtime "
+                f"is active ({'; '.join(probe_errors[:2])}). "
+                "Run: pip install numba-cuda nvidia-cuda-nvcc-cu12 nvidia-cuda-nvrtc-cu12 nvidia-cuda-runtime-cu12 "
+                "to activate automatic GPU acceleration; falling back to multi-core CPU."
             )
+            notes.append(msg)
+            logger.warning(msg)
         else:
             notes.append(
                 f"No NVIDIA CUDA GPU detected; running in multi-core CPU mode ({threads} threads, {avail_ram_gb:.1f} GB RAM free)."

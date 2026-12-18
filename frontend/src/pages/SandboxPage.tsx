@@ -8,7 +8,6 @@
 
 import { useEffect, useState } from "react";
 import { api } from "../api/client";
-import { Collision3DScene } from "../components/Collision3DScene";
 import { PlanetCard } from "../components/PlanetCard";
 import { PreImpactPreviewScene, RealSphTimelineScene } from "../components/RealSphTimelineScene";
 import type {
@@ -18,18 +17,18 @@ import type {
   NormalizedImpactResult,
   PlanetTemplate,
   PlanetVisualizationPayload,
-  PredictionResponse,
   SimulationPlan,
   SphTimeline,
 } from "../types/impacttrace";
 
 interface Props {
   initialAtlasLaunch?: AtlasLaunchConfigResponse | null;
+  initialJobId?: string | null;
 }
 
 type InspectorTab = "outcomes" | "diagnostics" | "interiors" | "logs";
 
-export function SandboxPage({ initialAtlasLaunch }: Props) {
+export function SandboxPage({ initialAtlasLaunch, initialJobId }: Props) {
   const [templates, setTemplates] = useState<PlanetTemplate[]>([]);
   const [targetTplId, setTargetTplId] = useState("earth");
   const [impactorTplId, setImpactorTplId] = useState("theia");
@@ -55,12 +54,12 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
   const [customWater, setCustomWater] = useState(0.0);
   const [customSpin, setCustomSpin] = useState(0.0);
 
-  // Active simulation / prediction state
+  // Active simulation state
   const [activeJob, setActiveJob] = useState<any | null>(null);
   const [sphResult, setSphResult] = useState<NormalizedImpactResult | null>(null);
   const [sphTimeline, setSphTimeline] = useState<SphTimeline | null>(null);
-  const [mlPrediction, setMlPrediction] = useState<PredictionResponse | null>(null);
-  const [viewMode, setViewMode] = useState<"preview" | "sph" | "ml">("preview");
+  const [viewMode, setViewMode] = useState<"preview" | "sph">("preview");
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("outcomes");
   const [running, setRunning] = useState(false);
@@ -151,37 +150,127 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
     return () => window.clearTimeout(timer);
   }, [target?.profile_id, impactor?.profile_id, speedVesc, angleDeg, fidelity]);
 
-  // Poll active async SPH simulation job until completion
+  // Reconnect to a persisted job from URL (?job=<uuid>) or Simulations tab
   useEffect(() => {
-    if (!activeJob) return;
-    const terminal = ["succeeded", "failed", "cancelled"].includes(activeJob.state);
-    if (terminal) return;
-
-    const timer = window.setInterval(async () => {
-      try {
-        const detail = await api.getSphJob(activeJob.job_id);
+    if (!initialJobId) return;
+    api
+      .getSphJob(initialJobId)
+      .then(async (detail) => {
         setActiveJob(detail.job);
+        setExperimentName(detail.job.experiment_title || experimentName);
         if (detail.job.state === "succeeded") {
           setRunning(false);
           setSphResult(detail.result);
           if (detail.has_timeline) {
-            const tl = await api.getSphTimeline(activeJob.job_id);
+            const tl = await api.getSphTimeline(initialJobId);
             setSphTimeline(tl.timeline);
             setViewMode("sph");
             setInspectorTab("outcomes");
           }
+        } else if (!["failed", "cancelled"].includes(detail.job.state)) {
+          setRunning(true);
+        }
+      })
+      .catch(() => {});
+  }, [initialJobId]);
+
+  // Live SSE stream for active SPH simulation job with automatic polling fallback
+  useEffect(() => {
+    const jobId = activeJob?.job_id;
+    if (!jobId || !running) return;
+
+    let unmounted = false;
+    let pollTimer: number | null = null;
+    let finalized = false;
+
+    const fetchFinalOrStatus = async () => {
+      if (finalized) return;
+      try {
+        const detail = await api.getSphJob(jobId);
+        if (unmounted) return;
+        setActiveJob(detail.job);
+        if (detail.job.state === "succeeded") {
+          finalized = true;
+          setSphResult(detail.result);
+          if (detail.has_timeline) {
+            try {
+              const tl = await api.getSphTimeline(jobId);
+              if (!unmounted) {
+                setSphTimeline(tl.timeline);
+                setViewMode("sph");
+                setSidebarCollapsed(true);
+                setInspectorTab("outcomes");
+              }
+            } catch (tlErr) {
+              if (!unmounted) {
+                setError(`Simulation finished, but failed to load 3D timeline: ${(tlErr as Error).message}`);
+              }
+            }
+          }
+          // IMPORTANT: clear running AFTER timeline loads so effect cleanup does not abort setSphTimeline!
+          if (!unmounted) setRunning(false);
         } else if (detail.job.state === "failed" || detail.job.state === "cancelled") {
+          finalized = true;
           setRunning(false);
           if (detail.job.error_message) setError(detail.job.error_message);
         }
       } catch (e) {
-        setRunning(false);
-        setError((e as Error).message);
+        if (!unmounted) {
+          setRunning(false);
+          setError((e as Error).message);
+        }
       }
-    }, 800);
+    };
 
-    return () => window.clearInterval(timer);
-  }, [activeJob]);
+    const startPolling = () => {
+      if (pollTimer != null || finalized) return;
+      pollTimer = window.setInterval(fetchFinalOrStatus, 1000);
+    };
+
+    const closeSse = api.streamJobEvents(
+      jobId,
+      (ev) => {
+        if (unmounted) return;
+        const pct = Math.round((ev.progress ?? 0) * 100);
+        const logLine = `[${String(ev.state || "running").toUpperCase()}] (${pct}%) ${ev.message || ""}`;
+        setActiveJob((prev: any) => {
+          if (!prev) return prev;
+          const prevLogs: string[] = Array.isArray(prev.logs) ? prev.logs : [];
+          const nextLogs =
+            prevLogs.length > 0 && prevLogs[prevLogs.length - 1] === logLine
+              ? prevLogs
+              : [...prevLogs, logLine];
+          return {
+            ...prev,
+            state: ev.state,
+            progress: ev.progress,
+            events: [...(prev.events || []), ev],
+            logs: nextLogs,
+          };
+        });
+        if (["succeeded", "failed", "cancelled"].includes(ev.state)) {
+          closeSse();
+          if (pollTimer != null) {
+            window.clearInterval(pollTimer);
+            pollTimer = null;
+          }
+          fetchFinalOrStatus();
+        }
+      },
+      () => {
+        if (!unmounted && !finalized) startPolling();
+      }
+    );
+
+    // Also do one immediate status sync in case the job already finished before SSE opened
+    fetchFinalOrStatus();
+
+    return () => {
+      unmounted = true;
+      closeSse();
+      if (pollTimer != null) window.clearInterval(pollTimer);
+    };
+  }, [activeJob?.job_id, running]);
 
   const handleSelectTemplate = async (slot: "target" | "impactor", tplId: string) => {
     setError(null);
@@ -239,7 +328,14 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
     setRunning(true);
     setSphTimeline(null);
     setSphResult(null);
+    setViewMode("preview");
     setInspectorTab("logs");
+    // Keep the home URL clean so refreshing the Sandbox does not auto-replay old runs
+    if (window.location.search.includes("job=")) {
+      const url = new URL(window.location.href);
+      url.searchParams.delete("job");
+      window.history.replaceState({}, "", url.toString());
+    }
     try {
       const job = await api.submitSphJob({
         experiment_title: experimentName || `${target.name} + ${impactor.name}`,
@@ -269,42 +365,37 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
     }
   };
 
-  const handleFastMlEstimate = async () => {
-    if (!target || !impactor) return;
-    setError(null);
-    setNotice(null);
-    setRunning(true);
-    try {
-      const res = await api.predictCollision({
-        target_profile: target,
-        impactor_profile: impactor,
-        speed_value: speedVesc,
-        speed_unit: "v_esc_mut",
-        impact_angle_deg: angleDeg,
-        preferred_model_id: null, // Always auto-selected by Compatibility Layer
-      });
-      setMlPrediction(res);
-      setViewMode("ml");
-      setInspectorTab("outcomes");
-    } catch (e) {
-      setError((e as Error).message);
-    } finally {
-      setRunning(false);
-    }
-  };
-
-  const activeResult: NormalizedImpactResult | null =
-    viewMode === "sph" ? sphResult : viewMode === "ml" ? mlPrediction?.result ?? null : null;
+  const activeResult: NormalizedImpactResult | null = viewMode === "sph" ? sphResult : null;
 
   const targetTemplate = templates.find((t) => t.template_id === targetTplId);
   const impactorTemplate = templates.find((t) => t.template_id === impactorTplId);
 
   return (
-    <div className="studio-layout">
-      {/* Left Rail: Clean Physical Experiment Setup */}
+    <div className="sandbox-workspace">
+      <div className="workspace-heading">
+        <div>
+          <div className="eyebrow">SIMULATION WORKSPACE <span className="status-dot" /></div>
+          <h1>Planetary Sandbox</h1>
+          <p>Configure an impact, run a prediction or SPH simulation, and inspect the result.</p>
+        </div>
+        <div className="workspace-mode">LOCAL SCIENCE ENGINE <span>CPU READY</span></div>
+      </div>
+      <div className={`studio-layout ${sidebarCollapsed ? "sidebar-collapsed" : ""}`}>
+      {/* Left Rail: Clean Physical Experiment Setup (auto-collapses when simulation plays) */}
+      {!sidebarCollapsed && (
       <aside className="studio-sidebar">
         <div className="panel">
-          <h3 className="panel-title">Collision Experiment</h3>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", marginBottom: "0.65rem" }}>
+            <h3 className="panel-title" style={{ margin: 0 }}>Collision Experiment</h3>
+            <button
+              className="chip-btn"
+              style={{ fontSize: "0.72rem", padding: "0.2rem 0.5rem" }}
+              onClick={() => setSidebarCollapsed(true)}
+              title="Collapse experiment panel"
+            >
+              ‹ Hide
+            </button>
+          </div>
 
           <div className="field-group">
             <label>Experiment Name</label>
@@ -429,15 +520,6 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
                 Cancel Simulation
               </button>
             )}
-
-            <button
-              className="btn btn-secondary"
-              style={{ width: "100%" }}
-              onClick={handleFastMlEstimate}
-              disabled={running || !target || !impactor}
-            >
-              Fast ML Estimate
-            </button>
           </div>
 
           {/* Live Simulation Progress Bar */}
@@ -461,46 +543,98 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
           )}
         </div>
       </aside>
+      )}
 
       {/* Main Right Area: Hero 3D Viewport + Clean Tabbed Inspector Drawer */}
       <section className="studio-main">
-        {/* View Switcher if both SPH and ML have been run */}
-        {(sphTimeline || mlPrediction) && (
-          <div style={{ display: "flex", gap: "0.5rem", marginBottom: "0.6rem" }}>
-            <button
-              className={`chip-btn ${viewMode === "preview" ? "active" : ""}`}
-              onClick={() => setViewMode("preview")}
-            >
-              Pre-Impact Setup
-            </button>
-            {sphTimeline && (
+        {/* Floating controls below the top-left PLANETARY SANDBOX heading (never overlaps!) */}
+        {(sidebarCollapsed || sphTimeline) && (
+          <div
+            style={{
+              position: "absolute",
+              top: "4.6rem",
+              left: sidebarCollapsed ? "1rem" : "20.2rem",
+              zIndex: 18,
+              display: "flex",
+              gap: "0.45rem",
+              flexWrap: "wrap",
+            }}
+          >
+            {sidebarCollapsed && (
               <button
-                className={`chip-btn ${viewMode === "sph" ? "active" : ""}`}
-                onClick={() => setViewMode("sph")}
+                className="chip-btn active"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Open collision experiment controls"
               >
-                Actual SPH Playback ({sphTimeline.frame_count} snapshots)
+                ☰ Configure Experiment
               </button>
             )}
-            {mlPrediction && (
-              <button
-                className={`chip-btn ${viewMode === "ml" ? "active" : ""}`}
-                onClick={() => setViewMode("ml")}
-              >
-                Fast ML Schematic ({String(mlPrediction.result.provenance.model_id)})
-              </button>
+            {sphTimeline && (
+              <>
+                <button
+                  className={`chip-btn ${viewMode === "preview" ? "active" : ""}`}
+                  onClick={() => setViewMode("preview")}
+                >
+                  Pre-Impact Setup
+                </button>
+                <button
+                  className={`chip-btn ${viewMode === "sph" ? "active" : ""}`}
+                  onClick={() => setViewMode("sph")}
+                >
+                  SPH Playback ({sphTimeline.frame_count} snaps)
+                </button>
+              </>
             )}
           </div>
         )}
 
-        <div className="panel" style={{ padding: "0.85rem" }}>
+        <div className="panel" style={{ padding: "0.85rem", position: "relative" }}>
+          {running && activeJob && (() => {
+            const rawProg = Number(activeJob.progress);
+            const pct = Number.isFinite(rawProg) ? Math.round(Math.min(100, Math.max(0, rawProg * 100))) : 0;
+            const latestEv =
+              Array.isArray(activeJob.events) && activeJob.events.length > 0
+                ? activeJob.events[activeJob.events.length - 1]
+                : null;
+            const rawMsg = latestEv?.message || "Initializing planetary SPH solver...";
+            // Strip verbose parenthetical solver specs so the hairline caption stays crisp and never clips mid-word
+            const liveMsg = rawMsg.replace(/\s*\([^)]*\)/g, "").replace(/\s{2,}/g, " ").trim();
+            const nPts =
+              activeJob.metadata?.actual_particles_total ??
+              plan?.predicted_actual_particles ??
+              plan?.total_particles ??
+              0;
+            const stateLabel =
+              activeJob.state === "preparing"
+                ? "PREPARING"
+                : activeJob.state === "postprocessing"
+                ? "ANALYZING"
+                : "SIMULATING";
+            return (
+              <div className="sim-hairline-hud" role="status" aria-live="polite">
+                <div className="sim-hairline-label">
+                  {stateLabel} &nbsp;{pct}%
+                </div>
+                <div className="sim-hairline-track">
+                  <div className="sim-hairline-fill" style={{ width: `${Math.max(2, pct)}%` }} />
+                </div>
+                <div className="sim-hairline-sub">
+                  {nPts > 0 ? `${nPts.toLocaleString()} SPH · ` : ""}
+                  {liveMsg}
+                </div>
+              </div>
+            );
+          })()}
           {viewMode === "sph" && sphTimeline ? (
             <RealSphTimelineScene
               timeline={sphTimeline}
               solverLabel={plan?.solver_label || "Multi-Core Planetary SPH v2"}
               metadata={activeJob?.metadata ?? null}
+              result={sphResult}
+              targetProfile={target}
+              impactorProfile={impactor}
+              variant="sandbox"
             />
-          ) : viewMode === "ml" && mlPrediction ? (
-            <Collision3DScene payload={mlPrediction.visualization} />
           ) : target && impactor ? (
             <PreImpactPreviewScene
               target={target}
@@ -808,6 +942,7 @@ export function SandboxPage({ initialAtlasLaunch }: Props) {
           </div>
         </div>
       )}
+      </div>
     </div>
   );
 }

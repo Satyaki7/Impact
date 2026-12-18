@@ -39,6 +39,14 @@ sph = [
 [project.scripts]
 impacttrace = "impacttrace.cli:main"
 
+# The repository also contains a `vendor/` directory beside the application.
+# It is loaded from its own path by the profile adapter and must not be
+# discovered as a second top-level distribution package.
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["impacttrace", "impacttrace.*"]
+exclude = ["tests", "tests.*", "vendor", "vendor.*"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]

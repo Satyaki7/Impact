@@ -567,3 +567,37 @@ export interface AtlasLaunchConfigResponse {
   disposition: ImpactTraceDisposition;
   recipe: AtlasSimulationRecipe;
 }
+
+
+export interface HardwareCapabilities {
+  compute_backend: "cuda" | "cpu";
+  cpu_model: string;
+  cpu_logical_threads: number;
+  cpu_physical_cores: number;
+  configured_cpu_threads: number;
+  cpu_freq_mhz: number;
+  total_ram_gb: number;
+  available_ram_gb: number;
+  free_disk_gb: number;
+  gpu_detected: boolean;
+  gpu_name?: string | null;
+  cuda_available: boolean;
+  cuda_provider: "numba_cuda" | "cupy" | "none";
+  vram_total_gb: number;
+  vram_free_gb: number;
+  max_recommended_particles: number;
+  tier_particle_budgets: Record<string, number>;
+  startup_summary: string;
+}
+
+export type RunLifecycleState =
+  | "draft"
+  | "submitting"
+  | "queued"
+  | "assigned"
+  | "preparing"
+  | "running"
+  | "postprocessing"
+  | "succeeded"
+  | "failed"
+  | "cancelled";

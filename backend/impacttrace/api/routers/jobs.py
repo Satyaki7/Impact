@@ -8,7 +8,8 @@ from pathlib import Path
 from uuid import UUID
 
 from fastapi import APIRouter, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
+import numpy as np
 
 from impacttrace.config import settings
 from impacttrace.experiments.service import experiment_service
@@ -101,6 +102,40 @@ def get_job_timeline_frame(job_id: UUID, frame_idx: int):
             http_status=404,
         )
     return {"job_id": str(job_id), "frame": frame}
+
+
+@router.get("/jobs/{job_id}/timeline/frames/{frame_idx}.bin")
+def get_job_timeline_frame_binary(job_id: UUID, frame_idx: int):
+    """GET `/api/v1/jobs/{job_id}/timeline/frames/{frame_idx}.bin`: stream compact Float32Array binary frame bytes for 60 FPS WebGL playback."""
+    job = job_manager.get_job(job_id)
+    if job is None:
+        raise ImpactTraceError(ErrorCode.ARTIFACT_MISSING, f"Job {job_id} not found.", http_status=404)
+    frame = job_manager.get_timeline_frame(job_id, frame_idx)
+    if frame is None:
+        raise ImpactTraceError(
+            ErrorCode.ARTIFACT_MISSING,
+            f"Timeline frame {frame_idx} not available for job {job_id}.",
+            http_status=404,
+        )
+    pos = np.asarray(frame["positions_m"], dtype=np.float32).ravel()
+    temps = np.asarray(
+        [np.nan if v is None else float(v) for v in frame["temperatures_k"]],
+        dtype=np.float32,
+    )
+    rhos = np.asarray(
+        [np.nan if v is None else float(v) for v in frame["densities_kg_m3"]],
+        dtype=np.float32,
+    )
+    payload = np.concatenate([pos, temps, rhos]).tobytes()
+    return Response(
+        content=payload,
+        media_type="application/octet-stream",
+        headers={
+            "X-Particle-Count": str(len(temps)),
+            "X-Frame-Time-S": str(frame["time_s"]),
+            "X-Frame-Index": str(frame_idx),
+        },
+    )
 
 
 @router.post("/jobs/{job_id}/save-experiment")

@@ -151,7 +151,7 @@ def _extract_single_frame(
 
 def _extract_timeline_manifest(
     snapshot_paths: list[str],
-    max_display_particles: int = 3500,
+    max_display_particles: int = 12000,
     fallback_n_target: int | None = None,
 ) -> tuple[dict[str, Any], np.ndarray]:
     """Build lightweight manifest + precomputed target telemetry + fixed color scales."""
@@ -211,7 +211,7 @@ def _extract_timeline_manifest(
 
 def _extract_timeline_from_snapshots(
     snapshot_paths: list[str],
-    max_display_particles: int = 3500,
+    max_display_particles: int = 12000,
     fallback_n_target: int | None = None,
 ) -> dict[str, Any]:
     """Read evolved HDF5 snapshots into a compact, stratified 3D playback timeline with target telemetry."""
@@ -564,11 +564,18 @@ class SimulationJobManager:
             job_id=str(job_id),
         ):
             try:
+                is_cuda_job = plan.compute_backend == "cuda"
+                assigned_worker = "local-cuda-worker-0" if is_cuda_job else "local-cpu-worker-0"
+                worker_desc = (
+                    f"{assigned_worker} ({plan.solver_label})"
+                    if is_cuda_job
+                    else f"{assigned_worker} ({plan.cpu_logical_threads} CPU threads)"
+                )
                 self._update_state(
                     job_id,
                     JobState.ASSIGNED,
                     0.04,
-                    f"Assigned to local-cpu-worker-0 ({plan.cpu_logical_threads} CPU threads).",
+                    f"Assigned to {worker_desc}.",
                     log_file=job_log,
                 )
                 if cancel_ev.is_set():
@@ -649,7 +656,7 @@ class SimulationJobManager:
                     self._update_state(job_id, JobState.RUNNING, mapped_p, msg, log_file=job_log, persist=False)
 
                 ctx = WorkerExecutionContext(
-                    worker_id="local-cpu-worker-0",
+                    worker_id=assigned_worker,
                     scratch_dir=scratch,
                     max_threads=plan.cpu_logical_threads,
                     on_log=lambda msg: self._append_log(job_id, msg, job_log),
@@ -666,6 +673,11 @@ class SimulationJobManager:
 
                 meta.solver_id = manifest.solver_id
                 meta.solver_version = manifest.solver_version
+                meta.planned_backend = manifest.planned_backend
+                meta.executed_backend = manifest.executed_backend
+                meta.fallback_occurred = manifest.fallback_occurred
+                meta.fallback_reason = manifest.fallback_reason
+                meta.device_name = manifest.device_name
                 meta.eos_model = manifest.eos_model
                 meta.hydro_formulation = manifest.hydro_formulation
                 meta.gravity_method = manifest.gravity_method
@@ -706,6 +718,13 @@ class SimulationJobManager:
                     )
                     norm_result.provenance["solver_id"] = manifest.solver_id
                     norm_result.provenance["solver_version"] = manifest.solver_version
+                    norm_result.provenance["planned_backend"] = manifest.planned_backend
+                    norm_result.provenance["executed_backend"] = manifest.executed_backend
+                    norm_result.provenance["fallback_occurred"] = manifest.fallback_occurred
+                    if manifest.fallback_reason:
+                        norm_result.provenance["fallback_reason"] = manifest.fallback_reason
+                    if manifest.device_name:
+                        norm_result.provenance["device_name"] = manifest.device_name
                     norm_result.provenance["ic_format"] = bundle.ic_format
                     norm_result.provenance["eos_model"] = manifest.eos_model
                     norm_result.provenance["hydro_formulation"] = manifest.hydro_formulation

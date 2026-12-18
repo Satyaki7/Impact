@@ -17,7 +17,7 @@ import hashlib
 import shutil
 import subprocess
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 
 import h5py
 import numpy as np
@@ -475,20 +475,53 @@ EoS:
             request.solver_id == "cuda_planetary_sph"
             or (request.solver_id == "auto" and hw.compute_backend == "cuda" and hw.cuda_available)
         )
+        planned_backend: Literal["cuda", "cpu", "swift"] = "cuda" if use_cuda else "cpu"
+        executed_backend: Literal["cuda", "cpu", "swift"] = planned_backend
+        fallback_occurred = False
+        fallback_reason: str | None = None
+        device_name = hw.gpu_name if use_cuda else hw.cpu_model
+
         dur_s = float(duration_seconds or request.duration_seconds or 14400.0)
         if use_cuda:
             _log(
-                f"Launching ImpactTrace CUDA Planetary SPH v2 ({hw.gpu_name}): "
+                f"Launching ImpactTrace CUDA Planetary SPH ({hw.gpu_name}): "
                 f"{bundle.total_particles:,} particles, {dur_s/3600:.2f} hr, {n_snapshots} HDF5 snapshots."
             )
-            run_out = run_cuda_planetary_sph(
-                ic_hdf5_path=Path(bundle.ic_hdf5_path),
-                output_dir=ctx.scratch_dir,
-                duration_seconds=dur_s,
-                n_snapshots=n_snapshots,
-                on_progress=on_progress,
-                is_cancelled=ctx.is_cancelled,
-            )
+            try:
+                run_out = run_cuda_planetary_sph(
+                    ic_hdf5_path=Path(bundle.ic_hdf5_path),
+                    output_dir=ctx.scratch_dir,
+                    duration_seconds=dur_s,
+                    n_snapshots=n_snapshots,
+                    on_progress=on_progress,
+                    is_cancelled=ctx.is_cancelled,
+                    allow_cpu_fallback=False,
+                )
+            except Exception as cuda_exc:
+                # Guarded CPU fallback: NEVER dump an unsafe GPU-sized job onto the CPU!
+                safe_cpu_limit = settings.default_sph_max_particles_cpu
+                if bundle.total_particles > safe_cpu_limit:
+                    raise RuntimeError(
+                        f"CUDA execution failed ({cuda_exc}) and particle count "
+                        f"({bundle.total_particles:,}) exceeds safe CPU ceiling ({safe_cpu_limit:,}). "
+                        "Refusing unsafe CPU fallback; fix CUDA runtime or lower fidelity."
+                    ) from cuda_exc
+                fallback_occurred = True
+                fallback_reason = str(cuda_exc)
+                executed_backend = "cpu"
+                device_name = hw.cpu_model
+                _log(
+                    f"CUDA execution failed ({cuda_exc}); falling back safely to Multi-Core CPU "
+                    f"({bundle.total_particles:,} particles <= {safe_cpu_limit:,} safe CPU ceiling)."
+                )
+                run_out = run_numba_planetary_sph(
+                    ic_hdf5_path=Path(bundle.ic_hdf5_path),
+                    output_dir=ctx.scratch_dir,
+                    duration_seconds=dur_s,
+                    n_snapshots=n_snapshots,
+                    on_progress=on_progress,
+                    is_cancelled=ctx.is_cancelled,
+                )
         else:
             _log(
                 f"Launching ImpactTrace Multi-Core Planetary SPH (Price 2012 + Balsara 1995 + Tillotson EOS): "
@@ -506,6 +539,11 @@ EoS:
         manifest = self.inspect_outputs(bundle, ctx.scratch_dir)
         manifest.solver_id = str(run_out.get("solver_id", "numba_planetary_sph"))
         manifest.solver_version = str(run_out.get("solver_version", "2.0.0"))
+        manifest.planned_backend = planned_backend
+        manifest.executed_backend = executed_backend
+        manifest.fallback_occurred = fallback_occurred
+        manifest.fallback_reason = fallback_reason
+        manifest.device_name = device_name
         manifest.eos_model = str(run_out.get("eos_model", "Tillotson+u_cold"))
         manifest.hydro_formulation = str(
             run_out.get("hydro_formulation", "Wendland-C2 grad-h + Monaghan-Balsara AV")

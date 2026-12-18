@@ -73,6 +73,11 @@ class SimulationMetadata(BaseModel):
     ic_format: str = "swift_hdf5_v1"
     solver_id: str = "numba_planetary_sph"
     solver_version: str = "2.0.0"
+    planned_backend: Literal["cuda", "cpu", "swift"] = "cpu"
+    executed_backend: Literal["cuda", "cpu", "swift"] = "cpu"
+    fallback_occurred: bool = False
+    fallback_reason: str | None = None
+    device_name: str | None = None
     eos_model: str = "Tillotson+u_cold"
     hydro_formulation: str = "Wendland-C2 grad-h + Monaghan-Balsara AV"
     gravity_method: str = "Barnes-Hut Octree (theta=0.5)"
@@ -122,6 +127,11 @@ class OutputManifest(BaseModel):
     bundle_id: UUID
     solver_id: str
     solver_version: str = "2.0.0"
+    planned_backend: Literal["cuda", "cpu", "swift"] = "cpu"
+    executed_backend: Literal["cuda", "cpu", "swift"] = "cpu"
+    fallback_occurred: bool = False
+    fallback_reason: str | None = None
+    device_name: str | None = None
     solver_executed: bool
     eos_model: str = "Tillotson+u_cold"
     hydro_formulation: str = "Price-2012 + Balsara-1995"

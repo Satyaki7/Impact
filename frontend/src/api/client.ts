@@ -23,7 +23,16 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  health: () => request<{ status: string; components: number; models_registered: number }>("/health"),
+  health: () =>
+    request<{
+      status: string;
+      components: number;
+      models_registered: number;
+      compute_backend?: "cuda" | "cpu";
+      gpu_name?: string | null;
+    }>("/health"),
+  getSystemHardware: () =>
+    request<import("../types/impacttrace").HardwareCapabilities>("/system/hardware"),
   listTemplates: () => request<import("../types/impacttrace").PlanetTemplate[]>("/templates"),
   instantiateTemplate: (templateId: string, useWoma = true) =>
     request<{
@@ -101,4 +110,24 @@ export const api = {
     ),
   cancelSphJob: (jobId: string) =>
     request<any>(`/jobs/${jobId}/cancel`, { method: "POST" }),
+  streamJobEvents: (
+    jobId: string,
+    onEvent: (ev: { state: string; progress: number; message: string; timestamp?: string }) => void,
+    onError?: () => void
+  ): (() => void) => {
+    const es = new EventSource(`${API_BASE}/jobs/${encodeURIComponent(jobId)}/events`);
+    es.onmessage = (msg) => {
+      try {
+        const parsed = JSON.parse(msg.data);
+        onEvent(parsed);
+      } catch {
+        // ignore malformed heartbeat
+      }
+    };
+    es.onerror = () => {
+      es.close();
+      onError?.();
+    };
+    return () => es.close();
+  },
 };
