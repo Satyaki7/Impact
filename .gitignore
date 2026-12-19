@@ -1,0 +1,9 @@
+*.pyc
+*.nbc
+*.nbi
+*.hdf5
+*.egg-info/
+node_modules/
+/data/*.db
+/data/jobs/
+/data/logs/
