@@ -337,6 +337,7 @@ def run_gpu_hardware_benchmark(
         pos_scale = 1.5 * r_planet
 
         def _gpu_step() -> None:
+            """Execute one full GPU-resident SPH timestep (spatial hash, grad-h/EOS, hydro, gravity, CFL, KDK) and sync."""
             d_head[:] = -1
             k_cells[blocks, TPB](d_pos, inv_c, mask, d_ix, d_iy, d_iz, d_head, d_next)
             k_dens_eos[blocks, TPB](

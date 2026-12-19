@@ -114,4 +114,3 @@ impacttrace run --target earth --impactor theia --speed 1.15 --angle 45 --fideli
 | [API Reference](docs/API_ENDPOINTS.md) | REST endpoints, Server-Sent Events (SSE), and binary timeline payloads |
 | [Frontend & Visual Guide](docs/FRONTEND_GUIDE.md) | React/Three.js architecture, surface-skin renderer, colormaps, and UI conventions |
 | [Science & Model Evaluation](docs/MODEL_EVALUATION_AND_SCIENCE.md) | Conservation diagnostics, equations of state, remnant analysis, and model evaluation |
-| [Live Demo Walkthrough](docs/DEMO_SCRIPT.md) | Guided walkthrough of Planetary Sandbox, Impact Atlas, and Simulations Replay |
